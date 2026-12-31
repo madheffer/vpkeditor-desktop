@@ -22,13 +22,13 @@ use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 
 use crate::api::ApiClient;
 use crate::storage::Settings;
-use crate::updater::Updater;
+use crate::updater::{PackState, Updater};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const PRINTED_PERCENT_STEP: u8 = 25;
 const HELP: &str = "vpkeditor                      show the icon next to the clock
 vpkeditor once                 look at every pack once, finish what is due, and stop
 vpkeditor update <id>          the same, and update this workshop id without asking
-vpkeditor copy <id> <pack>     put one pack's changes onto another pack (gfl, mapeadores, ...)
 vpkeditor signin               sign in through the browser";
 
 fn main() {
@@ -48,17 +48,10 @@ fn main() {
 
 fn run_command(arguments: &[&str]) -> Result<()> {
     match arguments {
-        ["once"] => update_packs(|_| Ok(())),
+        ["once"] => update_packs(|_| {}),
         ["update", id] => {
             let workshop_id = parse_id(id)?;
-            update_packs(|updater| {
-                updater.update_now(workshop_id);
-                Ok(())
-            })
-        }
-        ["copy", id, pack] => {
-            let workshop_id = parse_id(id)?;
-            update_packs(|updater| updater.copy_changes(workshop_id, pack))
+            update_packs(|updater| updater.update_now(workshop_id))
         }
         ["signin"] => {
             storage::save_key(&sign_in::sign_in(&storage::api_url(), &storage::site_url())?)?;
@@ -74,14 +67,19 @@ fn parse_id(text: &str) -> Result<u64> {
 }
 
 /// Runs until nothing is left to do.
-fn update_packs(prepare: impl FnOnce(&mut Updater<ApiClient>) -> Result<()>) -> Result<()> {
+fn update_packs(prepare: impl FnOnce(&mut Updater<ApiClient>)) -> Result<()> {
     ensure!(windows::claim_single_instance(), "VPK Editor is already running. Quit it from its icon first.");
     let library = steam::find_library().context("CS2 was not found on this PC.")?;
     let key = storage::load_key().context("Sign in first: vpkeditor signin")?;
     let settings = Settings::load();
-    let mut updater = Updater::new(ApiClient::new(&storage::api_url(), Some(key)), library, |_, _| {});
+    let on_download = |workshop_id, percent| {
+        if percent % PRINTED_PERCENT_STEP == 0 {
+            println!("        {workshop_id}: {}", messages::describe(&PackState::Downloading(percent)));
+        }
+    };
+    let mut updater = Updater::new(ApiClient::new(&storage::api_url(), Some(key)), library, on_download);
     updater.tick(&settings);
-    prepare(&mut updater)?;
+    prepare(&mut updater);
 
     let started = Instant::now();
     let mut previous = Vec::new();

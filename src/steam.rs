@@ -76,23 +76,30 @@ pub fn installed_release(library: &Path, workshop_id: u64) -> Option<u64> {
 
 #[cfg(test)]
 pub mod fixture {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     /// Made up, and any number works: names and paths in tests are built from it.
     pub const WORKSHOP_ID: u64 = 9_000_000_000;
 
-    pub fn write_workshop_record(library: &Path, workshop_id: u64, release: u64) {
+    /// `releases` holds the workshop id and release of each item Steam has.
+    pub fn write_workshop_record(library: &Path, releases: &BTreeMap<u64, u64>) {
         let record = workshop_record(library);
         fs::create_dir_all(record.parent().unwrap()).unwrap();
-        let text = format!(
-            r#""AppWorkshop" {{ "WorkshopItemsInstalled" {{ "{workshop_id}" {{ "timeupdated" "{release}" }} }} }}"#
-        );
+        let items: String = releases
+            .iter()
+            .map(|(id, release)| format!(r#""{id}" {{ "timeupdated" "{release}" }} "#))
+            .collect();
+        let text = format!(r#""AppWorkshop" {{ "WorkshopItemsInstalled" {{ {items}}} }}"#);
         fs::write(record, text).unwrap();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::fixture::{write_workshop_record, WORKSHOP_ID};
     use super::*;
 
@@ -115,7 +122,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let release = 1_798_695_634;
         assert_eq!(installed_release(temp.path(), WORKSHOP_ID), None);
-        write_workshop_record(temp.path(), WORKSHOP_ID, release);
+        write_workshop_record(temp.path(), &BTreeMap::from([(WORKSHOP_ID, release)]));
         assert_eq!(installed_release(temp.path(), WORKSHOP_ID), Some(release));
         assert_eq!(installed_release(temp.path(), WORKSHOP_ID + 1), None);
     }

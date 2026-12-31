@@ -5,7 +5,7 @@ use std::mem;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 
 use crate::api::{self, Api, ApiError, BuildStatus, Pack, UpdateRequest, UpdateResponse, UpdateStatus};
 use crate::pack_folder::{self, Contents, FileStamp, PackFolder, PackInUse, Snapshot};
@@ -25,6 +25,8 @@ pub enum PackState {
     UpdateReady,
     /// Steam has a release the site is still fetching.
     WaitingForSite,
+    /// The site is still busy with the player's other builds.
+    WaitingForTurn,
     Building(u8),
     Downloading(u8),
     InUse,
@@ -46,7 +48,6 @@ impl PackState {
 pub struct PackStatus {
     pub workshop_id: u64,
     pub name: String,
-    pub pack_id: Option<String>,
     pub state: PackState,
 }
 
@@ -112,10 +113,6 @@ impl<A: Api> Updater<A> {
         }
     }
 
-    pub fn packs(&self) -> &[Pack] {
-        &self.packs
-    }
-
     /// The site no longer accepts this PC's key.
     pub fn is_signed_out(&self) -> bool {
         self.is_signed_out
@@ -134,12 +131,7 @@ impl<A: Api> Updater<A> {
         let mut statuses = Vec::new();
         for workshop_id in workshop_ids {
             if let Some(state) = self.check_pack(workshop_id, settings.update_mode(workshop_id)) {
-                statuses.push(PackStatus {
-                    workshop_id,
-                    name: self.pack_name(workshop_id),
-                    pack_id: self.pack(workshop_id).map(|pack| pack.pack_id.clone()),
-                    state,
-                });
+                statuses.push(PackStatus { workshop_id, name: self.pack_name(workshop_id), state });
             }
         }
         add_ids_to_shared_names(&mut statuses);
@@ -155,36 +147,6 @@ impl<A: Api> Updater<A> {
         session.answer = None;
         session.pause = None;
         session.failures = 0;
-    }
-
-    /// Builds the changes in one pack on another pack. The first pack stays as it is.
-    pub fn copy_changes(&mut self, from_id: u64, to_pack: &str) -> Result<()> {
-        let record = PackRecord::load(from_id);
-        ensure!(record.recipe.is_some(), "There is no build of yours in this pack.");
-        let contents = self.folder(from_id).inspect()?;
-        let request = UpdateRequest {
-            to_pack: Some(to_pack.to_string()),
-            ..self.describe_build(from_id, &record, &contents)?
-        };
-        let response = self.send(&request)?;
-        if response.status != UpdateStatus::Queued {
-            bail!(response.detail.unwrap_or_else(|| "The site could not copy these changes.".into()));
-        }
-
-        let target = &response.pack;
-        let has_folder = |id: &u64| self.folder(*id).exists();
-        let installed_id = target.workshop_ids.iter().copied().find(has_folder);
-        let Some(to_id) = installed_id.or(target.workshop_id) else {
-            bail!("{} is not on the Steam workshop.", target.name);
-        };
-        let folder = self.folder(to_id);
-        folder.create()?;
-        let mut record = PackRecord::load(to_id);
-        record.file = folder.inspect()?.build.as_deref().and_then(FileStamp::of);
-        record.pending = Some(pending_build(response, steam::installed_release(&self.library, to_id), true)?);
-        record.save(to_id)?;
-        self.sessions.remove(&to_id);
-        Ok(())
     }
 
     fn refresh_pack_list(&mut self) {
@@ -213,7 +175,8 @@ impl<A: Api> Updater<A> {
     }
 
     fn pack_name(&self, workshop_id: u64) -> String {
-        self.pack(workshop_id).map_or_else(|| format!("Pack {workshop_id}"), |pack| pack.name.clone())
+        let listed = self.pack(workshop_id).map(|pack| pack.name.clone());
+        listed.or_else(|| PackRecord::load(workshop_id).name).unwrap_or_else(|| format!("Pack {workshop_id}"))
     }
 
     fn folder(&self, workshop_id: u64) -> PackFolder {
@@ -258,7 +221,8 @@ impl<A: Api> Updater<A> {
         let file = contents.build.as_deref().and_then(FileStamp::of);
         if let Some(build) = contents.build.as_deref().filter(|_| file.is_some() && file != record.file) {
             // The player put this build here, so nothing known about the last one counts any more.
-            record = PackRecord { recipe: vpk::read_recipe(build)?, file, ..Default::default() };
+            let recipe = vpk::read_recipe(build)?;
+            record = PackRecord { name: record.name, recipe, file, ..Default::default() };
             record.save(workshop_id)?;
             let requested = self.session(workshop_id).requested;
             self.sessions.insert(workshop_id, Session { requested, ..Default::default() });
@@ -326,6 +290,9 @@ impl<A: Api> Updater<A> {
             Ok(PackState::WaitingForSite) => {
                 Some(Pause { until: Instant::now() + RETRY_DELAY, state: PackState::WaitingForSite })
             }
+            Err(error) if is_waiting_for_turn(error) => {
+                Some(Pause { until: Instant::now() + RETRY_DELAY, state: PackState::WaitingForTurn })
+            }
             Err(error) if !error.is::<PackInUse>() => {
                 session.failures += 1;
                 Some(Pause {
@@ -361,12 +328,14 @@ impl<A: Api> Updater<A> {
         let requested = mem::take(&mut self.session(workshop_id).requested);
         match response.status {
             UpdateStatus::Queued => {
+                record.name = Some(response.pack.name.clone());
                 record.pending = Some(pending_build(response, steam_release, requested)?);
                 record.save(workshop_id)?;
                 Ok(PackState::Building(0))
             }
             UpdateStatus::Current if !missing => {
                 record.site_release = Some(response.pack.updated_at);
+                record.name = Some(response.pack.name);
                 record.steam_release = steam_release;
                 record.save(workshop_id)?;
                 self.session(workshop_id).failures = 0;
@@ -500,7 +469,9 @@ impl<A: Api> Updater<A> {
         self.sessions.remove(&workshop_id);
 
         let build = folder.inspect()?.build.context("The new build is not in its folder.")?;
+        let name = self.pack_name(workshop_id);
         PackRecord {
+            name: Some(name.clone()),
             job_id: Some(pending.job_id),
             recipe: vpk::read_recipe(&build)?,
             file: FileStamp::of(&build),
@@ -509,7 +480,6 @@ impl<A: Api> Updater<A> {
             pending: None,
         }
         .save(workshop_id)?;
-        let name = self.pack_name(workshop_id);
         self.notices.push(Notice::Updated { name, skipped: pending.skipped });
         Ok(PackState::Current)
     }
@@ -538,11 +508,17 @@ fn is_signed_out(error: &anyhow::Error) -> bool {
     matches!(error.downcast_ref(), Some(ApiError::SignedOut))
 }
 
+fn is_waiting_for_turn(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref(), Some(ApiError::TooManyBuilds))
+}
+
 fn failure_state(error: &anyhow::Error) -> PackState {
     if error.is::<PackInUse>() {
         PackState::InUse
     } else if is_signed_out(error) {
         PackState::SignedOut
+    } else if is_waiting_for_turn(error) {
+        PackState::WaitingForTurn
     } else {
         PackState::Failed(error.to_string())
     }
@@ -593,7 +569,7 @@ mod tests {
         workshop_id: u64,
         release: RefCell<String>,
         steam_release: Cell<u64>,
-        looks_at_build: Cell<u32>,
+        looks_at_build: RefCell<BTreeMap<String, u32>>,
         requests: RefCell<Vec<UpdateRequest>>,
         downloads: Cell<u32>,
         refuses: Cell<bool>,
@@ -601,14 +577,14 @@ mod tests {
         sends_damaged_files: Cell<bool>,
         lost_the_file: Cell<bool>,
         fails_builds: Cell<bool>,
+        has_too_many_builds: Cell<bool>,
     }
 
     impl FakeSite {
         fn pack(&self, workshop_id: u64) -> Pack {
             Pack {
                 pack_id: format!("p{workshop_id}"),
-                name: format!("Pack {workshop_id}"),
-                workshop_id: Some(workshop_id),
+                name: format!("Server {workshop_id}"),
                 workshop_ids: vec![workshop_id],
                 updated_at: self.release.borrow().clone(),
             }
@@ -623,13 +599,15 @@ mod tests {
 
         fn request_update(&self, request: &UpdateRequest) -> Result<UpdateResponse> {
             ensure!(!self.is_offline.get(), "offline");
+            ensure!(!self.has_too_many_builds.get(), ApiError::TooManyBuilds);
             self.requests.borrow_mut().push(request.clone());
-            self.looks_at_build.set(0);
+            let job_id = format!("job {}", request.workshop_id);
+            self.looks_at_build.borrow_mut().insert(job_id.clone(), 0);
             let built_on = request.recipe.as_ref().and_then(|recipe| recipe["version"].as_str());
             let is_current = built_on == Some(self.release.borrow().as_str());
             let status = if request.steam_release > Some(self.steam_release.get()) {
                 UpdateStatus::Waiting
-            } else if request.to_pack.is_none() && !request.missing && is_current {
+            } else if !request.missing && is_current {
                 UpdateStatus::Current
             } else if self.refuses.get() {
                 UpdateStatus::NeedsEditor
@@ -638,19 +616,20 @@ mod tests {
             } else {
                 UpdateStatus::Queued
             };
-            let target = request.to_pack.as_ref().map(|pack| pack[1..].parse().unwrap());
             Ok(UpdateResponse {
                 status,
                 detail: Some("Reason.".into()),
-                job_id: Some("job".into()),
+                job_id: Some(job_id),
                 skipped: vec!["Skipped pick".into()],
-                pack: self.pack(target.unwrap_or(request.workshop_id)),
+                pack: self.pack(request.workshop_id),
             })
         }
 
-        fn build(&self, _: &str) -> Result<Build> {
-            self.looks_at_build.set(self.looks_at_build.get() + 1);
-            let status = match self.looks_at_build.get() {
+        fn build(&self, job_id: &str) -> Result<Build> {
+            let mut looks = self.looks_at_build.borrow_mut();
+            let looks = looks.get_mut(job_id).unwrap();
+            *looks += 1;
+            let status = match *looks {
                 1 => BuildStatus::InProgress,
                 _ if self.fails_builds.get() => BuildStatus::Failed,
                 _ => BuildStatus::Completed,
@@ -665,9 +644,7 @@ mod tests {
 
         fn download(&self, _: &str, to: &Path, _: &dyn Fn(u8)) -> Result<String> {
             self.downloads.set(self.downloads.get() + 1);
-            if self.lost_the_file.get() {
-                bail!(ApiError::BuildNotFound);
-            }
+            ensure!(!self.lost_the_file.get(), ApiError::BuildNotFound);
             write_build(to, &self.release.borrow());
             api::sha256_of_file(to)
         }
@@ -695,7 +672,7 @@ mod tests {
                 workshop_id,
                 release: RefCell::new("r1".into()),
                 steam_release: Cell::new(1),
-                looks_at_build: Cell::default(),
+                looks_at_build: RefCell::default(),
                 requests: RefCell::default(),
                 downloads: Cell::default(),
                 refuses: Cell::default(),
@@ -703,30 +680,54 @@ mod tests {
                 sends_damaged_files: Cell::default(),
                 lost_the_file: Cell::default(),
                 fails_builds: Cell::default(),
+                has_too_many_builds: Cell::default(),
             };
             let updater = Updater::new(site, temp.path().into(), |_, _| {});
             let settings = Settings { packs: BTreeMap::from([(workshop_id, mode)]) };
             let pc = Self { temp, workshop_id, updater, settings };
-            fs::create_dir_all(pc.folder()).unwrap();
-            write_build(&pc.build_path(), "r1");
-            pc.set_steam_release(1);
+            pc.install_first_build(workshop_id);
             pc
         }
 
+        /// Adds a build in the server's other pack.
+        fn with_other_pack(mut self, mode: UpdateMode) -> (Self, u64) {
+            let other_id = other_pack(self.workshop_id);
+            self.settings.packs.insert(other_id, mode);
+            self.install_first_build(other_id);
+            (self, other_id)
+        }
+
+        fn install_first_build(&self, workshop_id: u64) {
+            fs::create_dir_all(self.folder_of(workshop_id)).unwrap();
+            write_build(&self.build_path_of(workshop_id), "r1");
+            self.set_steam_release(1);
+        }
+
+        fn folder_of(&self, workshop_id: u64) -> PathBuf {
+            steam::pack_folder(self.temp.path(), workshop_id)
+        }
+
         fn folder(&self) -> PathBuf {
-            steam::pack_folder(self.temp.path(), self.workshop_id)
+            self.folder_of(self.workshop_id)
+        }
+
+        fn build_path_of(&self, workshop_id: u64) -> PathBuf {
+            self.folder_of(workshop_id).join(vpk::single_name(workshop_id))
         }
 
         fn build_path(&self) -> PathBuf {
-            self.folder().join(vpk::single_name(self.workshop_id))
+            self.build_path_of(self.workshop_id)
         }
 
         fn set_steam_release(&self, release: u64) {
-            write_workshop_record(self.temp.path(), self.workshop_id, release);
+            let releases = self.settings.packs.keys().map(|&workshop_id| (workshop_id, release)).collect();
+            write_workshop_record(self.temp.path(), &releases);
         }
 
         fn steam_downloads(&self, release: u64) {
-            write_official_set(&self.folder(), self.workshop_id);
+            for &workshop_id in self.settings.packs.keys() {
+                write_official_set(&self.folder_of(workshop_id), workshop_id);
+            }
             self.set_steam_release(release);
         }
 
@@ -734,33 +735,46 @@ mod tests {
             *self.site().release.borrow_mut() = release.into();
             self.site().steam_release.set(steam_release);
             self.updater.pack_list_due = Instant::now();
-            self.skip_pause();
+            self.skip_pauses();
         }
 
-        fn skip_pause(&mut self) {
-            self.updater.session(self.workshop_id).pause = None;
+        fn skip_pauses(&mut self) {
+            self.updater.sessions.values_mut().for_each(|session| session.pause = None);
         }
 
         fn site(&self) -> &FakeSite {
             &self.updater.api
         }
 
-        fn tick(&mut self) -> Option<PackState> {
+        fn tick_all(&mut self) -> Vec<(u64, PackState)> {
             let statuses = self.updater.tick(&self.settings);
-            statuses
+            statuses.into_iter().map(|status| (status.workshop_id, status.state)).collect()
+        }
+
+        fn tick(&mut self) -> Option<PackState> {
+            let states = self.tick_all();
+            states
                 .into_iter()
-                .find(|status| status.workshop_id == self.workshop_id)
-                .map(|status| status.state)
+                .find(|(workshop_id, _)| *workshop_id == self.workshop_id)
+                .map(|(_, state)| state)
         }
 
         /// Looks until nothing is moving any more.
+        fn settle_all(&mut self) -> Vec<(u64, PackState)> {
+            (0..8).map(|_| self.tick_all()).last().unwrap()
+        }
+
         fn settle(&mut self) -> Option<PackState> {
             (0..8).map(|_| self.tick()).last().unwrap()
         }
 
-        fn installed_version(&self) -> String {
-            let recipe = vpk::read_recipe(&self.build_path()).unwrap().unwrap();
+        fn version_of(&self, workshop_id: u64) -> String {
+            let recipe = vpk::read_recipe(&self.build_path_of(workshop_id)).unwrap().unwrap();
             recipe["version"].as_str().unwrap().to_string()
+        }
+
+        fn installed_version(&self) -> String {
+            self.version_of(self.workshop_id)
         }
 
         fn assert_only_the_build_is_left(&self) {
@@ -786,7 +800,7 @@ mod tests {
         assert_eq!(pc.settle(), Some(PackState::Current));
         assert_eq!(pc.installed_version(), "r2");
         pc.assert_only_the_build_is_left();
-        let name = format!("Pack {}", pc.workshop_id);
+        let name = format!("Server {}", pc.workshop_id);
         let skipped = vec!["Skipped pick".into()];
         assert_eq!(pc.updater.take_notices(), [Notice::Updated { name, skipped }]);
     }
@@ -800,6 +814,8 @@ mod tests {
         pc.tick();
         assert!(file_names(&pc.folder()).len() > 1, "Steam may still be writing");
         assert_eq!(pc.tick(), Some(PackState::Current));
+        pc.updater.packs.clear();
+        assert_eq!(pc.updater.pack_name(pc.workshop_id), pc.site().pack(pc.workshop_id).name);
         pc.assert_only_the_build_is_left();
         assert_eq!(pc.request_count(), 1);
     }
@@ -929,7 +945,7 @@ mod tests {
         assert_eq!((pc.installed_version().as_str(), pc.site().downloads.get()), ("r1", 1));
 
         pc.site().sends_damaged_files.set(false);
-        pc.skip_pause();
+        pc.skip_pauses();
         assert_eq!(pc.settle(), Some(PackState::Current));
         assert_eq!(pc.installed_version(), "r2");
         pc.assert_only_the_build_is_left();
@@ -946,7 +962,7 @@ mod tests {
         assert_eq!(pc.site().downloads.get(), 1);
 
         pc.site().lost_the_file.set(false);
-        pc.skip_pause();
+        pc.skip_pauses();
         assert_eq!(pc.settle(), Some(PackState::Current));
         assert_eq!((pc.installed_version().as_str(), pc.request_count()), ("r2", 3));
     }
@@ -963,17 +979,68 @@ mod tests {
     }
 
     #[test]
-    fn changes_are_copied_to_another_pack_and_the_first_stays() {
-        let mut pc = TestPc::new(UpdateMode::Off);
-        pc.tick();
-        let to_id = other_pack(pc.workshop_id);
-        pc.settings.packs.insert(to_id, UpdateMode::Off);
-        pc.updater.copy_changes(pc.workshop_id, &format!("p{to_id}")).unwrap();
+    fn two_packs_are_updated_side_by_side() {
+        let (mut pc, other_id) = TestPc::new(UpdateMode::Automatic).with_other_pack(UpdateMode::Automatic);
+        let first_id = pc.workshop_id;
+        let both = |state: PackState| [(first_id, state.clone()), (other_id, state)];
+        assert_eq!(pc.settle_all(), both(PackState::Current));
+
+        pc.site_publishes("r2", 2);
+        pc.steam_downloads(2);
+        pc.tick_all();
+        assert_eq!(pc.tick_all(), both(PackState::Building(0)), "neither waits for the other");
+        assert_eq!(pc.settle_all(), both(PackState::Current));
+        assert_eq!(pc.updater.take_notices().len(), 2);
+        for workshop_id in [first_id, other_id] {
+            assert_eq!(pc.version_of(workshop_id), "r2");
+            assert_eq!(file_names(&pc.folder_of(workshop_id)), [vpk::single_name(workshop_id)]);
+        }
+    }
+
+    #[test]
+    fn each_pack_keeps_its_own_setting() {
+        let (mut pc, other_id) = TestPc::new(UpdateMode::Ask).with_other_pack(UpdateMode::Ask);
+        let first_id = pc.workshop_id;
+        pc.settle_all();
+        pc.site_publishes("r2", 1);
+        assert_eq!(pc.settle_all(), [(first_id, PackState::UpdateReady), (other_id, PackState::UpdateReady)]);
+
+        pc.updater.update_now(other_id);
+        assert_eq!(pc.settle_all(), [(first_id, PackState::UpdateReady), (other_id, PackState::Current)]);
+        assert_eq!((pc.version_of(first_id), pc.version_of(other_id)), ("r1".into(), "r2".into()));
+
+        pc.settings.packs.insert(first_id, UpdateMode::Off);
+        assert_eq!(pc.settle_all(), [(first_id, PackState::Off), (other_id, PackState::Current)]);
+    }
+
+    #[test]
+    fn a_pack_in_use_does_not_hold_back_the_other() {
+        let (mut pc, other_id) = TestPc::new(UpdateMode::Automatic).with_other_pack(UpdateMode::Automatic);
+        let first_id = pc.workshop_id;
+        pc.settle_all();
+        pc.site_publishes("r2", 1);
+        let in_use = File::open(pc.build_path()).unwrap();
+        assert_eq!(pc.settle_all(), [(first_id, PackState::InUse), (other_id, PackState::Current)]);
+        assert_eq!((pc.version_of(first_id), pc.version_of(other_id)), ("r1".into(), "r2".into()));
+        drop(in_use);
+        assert_eq!(pc.settle_all(), [(first_id, PackState::Current), (other_id, PackState::Current)]);
+        assert_eq!(pc.version_of(first_id), "r2");
+    }
+
+    #[test]
+    fn a_pack_waits_for_its_turn_when_the_site_is_busy() {
+        let mut pc = TestPc::new(UpdateMode::Ask);
         pc.settle();
-        assert_eq!(file_names(&steam::pack_folder(pc.temp.path(), to_id)), [vpk::single_name(to_id)]);
-        assert_eq!(pc.installed_version(), "r1");
-        let notices = pc.updater.take_notices();
-        assert!(matches!(&notices[..], [Notice::Updated { name, .. }] if *name == format!("Pack {to_id}")));
+        pc.site_publishes("r2", 1);
+        pc.site().has_too_many_builds.set(true);
+        pc.updater.update_now(pc.workshop_id);
+        assert_eq!(pc.settle(), Some(PackState::WaitingForTurn));
+        assert_eq!(pc.updater.session(pc.workshop_id).failures, 0, "waiting is not a failure");
+
+        pc.site().has_too_many_builds.set(false);
+        pc.skip_pauses();
+        assert_eq!(pc.settle(), Some(PackState::Current), "the player's click still counts");
+        assert_eq!(pc.installed_version(), "r2");
     }
 
     #[test]

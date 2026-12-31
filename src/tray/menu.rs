@@ -95,7 +95,7 @@ pub fn build(view: &View, settings: &Settings, starts_with_windows: bool) -> (Me
         menu.add_label("No build of yours found in CS2");
     }
     for pack in &view.packs {
-        let submenu = build_pack_menu(&mut actions, view, settings, pack);
+        let submenu = build_pack_menu(&mut actions, settings, pack);
         menu.add_submenu(&format!("{}: {}", pack.name, describe(&pack.state)), submenu);
     }
 
@@ -111,30 +111,13 @@ pub fn build(view: &View, settings: &Settings, starts_with_windows: bool) -> (Me
     (menu, actions)
 }
 
-fn build_pack_menu(actions: &mut Vec<Action>, view: &View, settings: &Settings, pack: &PackStatus) -> Menu {
+fn build_pack_menu(actions: &mut Vec<Action>, settings: &Settings, pack: &PackStatus) -> Menu {
     let menu = Menu::new();
     menu.add_action(actions, "Update now", false, Action::UpdateNow(pack.workshop_id));
     menu.add_separator();
     let current_mode = settings.update_mode(pack.workshop_id);
     for (text, mode) in UPDATE_MODES {
         menu.add_action(actions, text, mode == current_mode, Action::SetUpdateMode(pack.workshop_id, mode));
-    }
-
-    let mut targets =
-        view.copy_targets.iter().filter(|target| pack.pack_id.as_ref() != Some(&target.pack_id)).peekable();
-    if targets.peek().is_some() {
-        let submenu = Menu::new();
-        for target in targets {
-            let has_build = |other: &PackStatus| other.pack_id.as_ref() == Some(&target.pack_id);
-            let action = Action::CopyChanges {
-                from_id: pack.workshop_id,
-                target: target.clone(),
-                replaces_build: view.packs.iter().any(has_build),
-            };
-            submenu.add_action(actions, &target.name, false, action);
-        }
-        menu.add_separator();
-        menu.add_submenu("Copy my changes to", submenu);
     }
     menu
 }

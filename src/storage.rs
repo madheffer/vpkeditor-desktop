@@ -66,6 +66,8 @@ pub struct PendingBuild {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PackRecord {
+    /// Shown while the site cannot be reached.
+    pub name: Option<String>,
     /// The site's job, if the app installed the build itself.
     pub job_id: Option<String>,
     /// Kept so the player's changes survive Steam deleting the build.

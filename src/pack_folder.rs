@@ -73,11 +73,6 @@ impl PackFolder {
         self.path.is_dir()
     }
 
-    pub fn create(&self) -> Result<()> {
-        fs::create_dir_all(&self.path)
-            .with_context(|| format!("{} could not be created.", self.path.display()))
-    }
-
     /// Tells the player's build from other packs by the recipe that only builds from the site carry.
     pub fn inspect(&self) -> Result<Contents> {
         let mut contents = Contents::default();

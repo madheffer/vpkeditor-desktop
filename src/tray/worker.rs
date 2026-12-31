@@ -8,7 +8,7 @@ use anyhow::Result;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use super::{lock, Action, App, Command, CopyTarget, Notification, View, VIEW_CHANGED};
+use super::{lock, Action, App, Command, Notification, View, VIEW_CHANGED};
 use crate::api::{self, ApiClient};
 use crate::messages::announce;
 use crate::updater::{Notice, PackState, Updater};
@@ -131,16 +131,9 @@ impl Worker {
         let packs = updater.tick(&settings);
         let notices = updater.take_notices();
         let is_signed_in = !updater.is_signed_out();
-        let copy_targets = updater
-            .packs()
-            .iter()
-            .map(|pack| CopyTarget { pack_id: pack.pack_id.clone(), name: pack.name.clone() })
-            .collect();
-
         let is_active = packs.iter().any(|pack| pack.state.is_active());
         self.reporter.change_view(|view| {
             view.packs = packs;
-            view.copy_targets = copy_targets;
             view.is_signed_in = is_signed_in;
         });
         self.notify_about(notices);
@@ -174,14 +167,6 @@ impl Worker {
             Command::UpdateNow(workshop_id) => {
                 if let Some(updater) = &mut self.updater {
                     updater.update_now(workshop_id);
-                }
-            }
-            Command::CopyChanges { from_id, to_pack } => {
-                if let Some(updater) = &mut self.updater {
-                    if let Err(error) = updater.copy_changes(from_id, &to_pack) {
-                        let title = "Your changes were not copied";
-                        self.reporter.notify(Notification::new(title, error.to_string()));
-                    }
                 }
             }
             Command::SignIn => self.start_sign_in(),

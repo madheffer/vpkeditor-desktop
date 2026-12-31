@@ -10,6 +10,7 @@ pub fn describe(state: &PackState) -> String {
         PackState::Current => "Up to date".into(),
         PackState::UpdateReady => "Update available".into(),
         PackState::WaitingForSite => "New release, waiting for the site".into(),
+        PackState::WaitingForTurn => "Waiting for your other builds".into(),
         PackState::Building(percent) => format!("Building {percent}%"),
         PackState::Downloading(percent) => format!("Downloading {percent}%"),
         PackState::InUse => "Waiting for you to leave the server".into(),

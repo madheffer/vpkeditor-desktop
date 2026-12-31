@@ -14,9 +14,9 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{NIN_BALLOONUSERCLICK, NIN_SELECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, TranslateMessage, IDYES,
-    MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MSG, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, TranslateMessage, MSG, WM_APP, WM_CONTEXTMENU,
+    WM_DESTROY, WNDCLASSW,
 };
 
 use crate::messages::describe;
@@ -34,7 +34,6 @@ const STARTED_AGAIN: u32 = WM_APP + 3;
 /// What the worker should do for the player.
 enum Command {
     UpdateNow(u64),
-    CopyChanges { from_id: u64, to_pack: String },
     SignIn,
     SignInFinished { attempt: u32, result: Result<String> },
     SignOut,
@@ -47,18 +46,11 @@ enum Action {
     ShowMenu,
     UpdateNow(u64),
     SetUpdateMode(u64, UpdateMode),
-    CopyChanges { from_id: u64, target: CopyTarget, replaces_build: bool },
     OpenBuildHistory,
     SignIn,
     SignOut,
     ToggleStartWithWindows,
     Quit,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CopyTarget {
-    pack_id: String,
-    name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +79,6 @@ impl Notification {
 #[derive(Default)]
 struct View {
     packs: Vec<PackStatus>,
-    copy_targets: Vec<CopyTarget>,
     is_signed_in: bool,
     problem: Option<&'static str>,
     notifications: Vec<Notification>,
@@ -246,11 +237,6 @@ fn run_action(window: HWND, action: Action) {
             report_error(window, "Your choice was not saved", settings.save());
             send(Command::SettingsChanged);
         }
-        Action::CopyChanges { from_id, target, replaces_build } => {
-            if !replaces_build || confirm_replacing(window, &target.name) {
-                send(Command::CopyChanges { from_id, to_pack: target.pack_id });
-            }
-        }
         Action::OpenBuildHistory => {
             let url = format!("{}/builds", storage::site_url());
             report_error(window, "The site was not opened", windows::open_in_browser(&url));
@@ -272,15 +258,6 @@ fn report_error(window: HWND, title: &str, result: Result<()>) {
     if let Err(error) = result {
         notify(window, Notification::new(title, error.to_string()));
     }
-}
-
-fn confirm_replacing(window: HWND, pack_name: &str) -> bool {
-    let question = windows::to_wide(&format!(
-        "This replaces your {pack_name} build in CS2 with the changes from this one. Continue?"
-    ));
-    let style = MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND;
-    // SAFETY: both strings are null-terminated and outlive the call.
-    unsafe { MessageBoxW(window, question.as_ptr(), WINDOW_TITLE, style) == IDYES }
 }
 
 #[cfg(test)]

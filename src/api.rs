@@ -20,7 +20,6 @@ const DOWNLOAD_BUFFER_SIZE: usize = 1 << 20;
 pub struct Pack {
     pub pack_id: String,
     pub name: String,
-    pub workshop_id: Option<u64>,
     /// Every workshop item the pack is published as.
     #[serde(default)]
     pub workshop_ids: Vec<u64>,
@@ -35,8 +34,6 @@ pub struct UpdateRequest {
     pub job_id: Option<String>,
     pub sha256: Option<String>,
     pub recipe: Option<Value>,
-    /// Build the changes on this pack instead.
-    pub to_pack: Option<String>,
     /// The build is no longer on the PC.
     pub missing: bool,
     /// Only say whether there is an update.
@@ -92,12 +89,14 @@ pub struct Build {
 pub enum ApiError {
     SignedOut,
     BuildNotFound,
+    TooManyBuilds,
 }
 
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::SignedOut => "Sign in to keep your build up to date.",
+            Self::TooManyBuilds => "The site is still busy with your other builds.",
             Self::BuildNotFound => "The site no longer has this build.",
         })
     }
@@ -151,6 +150,7 @@ impl ApiClient {
             401 => return ApiError::SignedOut.into(),
             403 if self.key.is_none() => return ApiError::SignedOut.into(),
             404 | 410 if path.starts_with("/v1/builds/") => return ApiError::BuildNotFound.into(),
+            429 => return ApiError::TooManyBuilds.into(),
             _ => {}
         }
         let body: Option<Value> = response.into_json().ok();
@@ -293,7 +293,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(request).unwrap(),
             json!({
-                "workshopId": WORKSHOP_ID, "jobId": null, "sha256": null, "recipe": null, "toPack": null,
+                "workshopId": WORKSHOP_ID, "jobId": null, "sha256": null, "recipe": null,
                 "missing": false, "check": true, "steamUpdatedAt": steam_release
             })
         );
@@ -323,6 +323,10 @@ mod tests {
         let (client, _) = serve("410 Gone", 0, "");
         let error = client.build("abc").unwrap_err();
         assert_eq!(error.downcast_ref(), Some(&ApiError::BuildNotFound));
+
+        let (client, _) = serve("429 Too Many Requests", 0, "");
+        let error = client.packs().unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&ApiError::TooManyBuilds));
 
         let (client, _) = serve("503 Paused", 20, "{\"detail\":\"Paused.\"}");
         assert_eq!(client.packs().unwrap_err().to_string(), "Paused.");

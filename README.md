@@ -16,14 +16,14 @@ Each pack has its own setting:
 - **Ask me first** (the default): you get a notification, and nothing happens until you click it.
 - **Off**: the pack is left alone.
 
-**Copy my changes to** builds the same changes on another server's pack. Picks that only exist in the first pack are
-left out and named.
+The packs are independent: with a GFL and a Mapeadores build installed, each has its own line in the menu, its own
+setting and its own updates.
 
 ## What it does on your PC
 
 - **Reads** Steam's library list and its workshop record for CS2, to find the pack folders and their release.
-- **Writes and deletes** only in `steamapps\workshop\content\730\<pack id>`, for packs you have a build in or copy one
-  to. Your build is kept there as `<pack id>.vpk` (or `_dir` and numbered parts when it is over 2 GB). Steam's own files
+- **Writes and deletes** only in `steamapps\workshop\content\730\<pack id>`, for packs you have a build in.
+  Your build is kept there as `<pack id>.vpk` (or `_dir` and numbered parts when it is over 2 GB). Steam's own files
   for that pack and `publish_data.txt` are removed once your build is on the release they hold. If a swap is cut off,
   the next start undoes it.
 - **Keeps** its settings, your sign-in and what it knows about your builds in `%APPDATA%\VpkEditor`. The sign-in is
@@ -70,11 +70,10 @@ Turn off **Start with Windows**, choose **Sign out** and then **Quit** in the me
 vpkeditor                      show the icon next to the clock
 vpkeditor once                 look at every pack once, finish what is due, and stop
 vpkeditor update <id>          the same, and update this workshop id without asking
-vpkeditor copy <id> <pack>     put one pack's changes onto another pack (gfl, mapeadores, ...)
 vpkeditor signin               sign in through the browser
 ```
 
-Quit the app from its icon before you use `once`, `update` or `copy`.
+Quit the app from its icon before you use `once` or `update`.
 
 For testing, `VPKEDITOR_LIBRARY` points it at another Steam library and `VPKEDITOR_CONFIG_DIR` at another settings
 folder, so your real ones stay untouched.
