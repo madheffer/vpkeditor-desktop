@@ -17,7 +17,6 @@ use crate::vpk;
 
 /// Steam's note about the upload, which belongs to its pack files.
 const PUBLISH_DATA: &str = "publish_data.txt";
-const INDEX_SUFFIX: &str = "_dir.vpk";
 const WORK_FOLDER: &str = ".vpkeditor-tmp";
 pub const DAMAGED: &str = "The download arrived damaged and was thrown away.";
 const ZIP_SIGNATURE: [u8; 4] = *b"PK\x03\x04";
@@ -83,8 +82,8 @@ impl PackFolder {
     pub fn inspect(&self) -> Result<Contents> {
         let mut contents = Contents::default();
         let mut builds = Vec::new();
-        for suffix in [INDEX_SUFFIX, ".vpk"] {
-            let path = self.path.join(format!("{}{suffix}", self.workshop_id));
+        for name in [vpk::index_name(self.workshop_id), vpk::single_name(self.workshop_id)] {
+            let path = self.path.join(name);
             if !is_readable(&path)? {
                 continue;
             }
@@ -125,7 +124,7 @@ impl PackFolder {
 
     fn is_pack_file(&self, name: &str) -> bool {
         let id = self.workshop_id.to_string();
-        let suffix = name.strip_prefix(&id).and_then(|rest| rest.strip_suffix(".vpk"));
+        let suffix = name.strip_prefix(&id).and_then(|rest| rest.strip_suffix(vpk::EXTENSION));
         name == PUBLISH_DATA
             || suffix.is_some_and(|suffix| {
                 suffix.is_empty() || suffix.strip_prefix('_').is_some_and(is_set_member)
@@ -169,7 +168,7 @@ impl PackFolder {
         if signature == ZIP_SIGNATURE {
             return self.unpack_set(download);
         }
-        let file = self.incoming_folder().join(format!("{}.vpk", self.workshop_id));
+        let file = self.incoming_folder().join(vpk::single_name(self.workshop_id));
         fs::rename(download, &file)?;
         vpk::verify(&file).context(DAMAGED)?;
         Ok(vec![file])
@@ -182,19 +181,20 @@ impl PackFolder {
             let mut member = archive.by_index(index)?;
             let name = member.name();
             let suffix = name
-                .strip_suffix(".vpk")
+                .strip_suffix(vpk::EXTENSION)
                 .and_then(|stem| stem.rsplit_once('_'))
                 .map(|(_, suffix)| suffix)
                 .filter(|suffix| is_set_member(suffix))
                 .with_context(|| format!("The download holds an unexpected file: {name}"))?;
-            let file = self.incoming_folder().join(format!("{}_{suffix}.vpk", self.workshop_id));
+            let file =
+                self.incoming_folder().join(format!("{}_{suffix}{}", self.workshop_id, vpk::EXTENSION));
             io::copy(&mut member, &mut File::create(&file)?)?;
             files.push(file);
         }
         drop(archive);
         fs::remove_file(download)?;
-        let index = format!("{}{INDEX_SUFFIX}", self.workshop_id);
-        vpk::verify(&self.incoming_folder().join(index)).context(DAMAGED)?;
+        let index = self.incoming_folder().join(vpk::index_name(self.workshop_id));
+        vpk::verify(&index).context(DAMAGED)?;
         Ok(files)
     }
 
@@ -299,7 +299,7 @@ fn is_set_member(suffix: &str) -> bool {
 }
 
 pub fn is_index(file: &Path) -> bool {
-    file.to_string_lossy().ends_with(INDEX_SUFFIX)
+    file.to_string_lossy().ends_with(vpk::INDEX_SUFFIX)
 }
 
 fn moved_to(file: &Path, folder: &Path) -> PathBuf {
@@ -322,13 +322,13 @@ pub mod fixture {
 
     pub fn write_build(path: &Path, version: &str) {
         let recipe = format!(r#"{{"version":"{version}"}}"#);
-        write_vpk(path, &[("vpkeditor/preset.json", recipe.as_bytes())]);
+        write_vpk(path, &[(vpk::RECIPE_PATH, recipe.as_bytes())]);
     }
 
     pub fn write_official_set(folder: &Path, workshop_id: u64) {
-        let index = folder.join(format!("{workshop_id}_dir.vpk"));
+        let index = folder.join(vpk::index_name(workshop_id));
         write_vpk(&index, &[("a/official.txt", b"official")]);
-        fs::write(folder.join(format!("{workshop_id}_000.vpk")), "part").unwrap();
+        fs::write(folder.join(vpk::part_name(workshop_id, 0)), "part").unwrap();
         fs::write(folder.join(PUBLISH_DATA), "note").unwrap();
     }
 }
@@ -343,9 +343,20 @@ mod tests {
 
     use super::fixture::{file_names, write_build, write_official_set};
     use super::*;
+    use crate::steam::fixture::WORKSHOP_ID;
     use crate::vpk::fixture::{write_vpk_set, TestFile};
 
-    const ID: u64 = 7;
+    fn build_name() -> String {
+        vpk::single_name(WORKSHOP_ID)
+    }
+
+    fn index_name() -> String {
+        vpk::index_name(WORKSHOP_ID)
+    }
+
+    fn backup_name() -> String {
+        format!("{}.bak", build_name())
+    }
 
     struct TestFolder {
         temp: tempfile::TempDir,
@@ -355,16 +366,16 @@ mod tests {
     impl TestFolder {
         fn empty() -> Self {
             let temp = tempfile::tempdir().unwrap();
-            let folder = PackFolder::new(temp.path().into(), ID);
+            let folder = PackFolder::new(temp.path().into(), WORKSHOP_ID);
             Self { temp, folder }
         }
 
         /// A build, the set Steam put next to it, and a file that is none of our business.
         fn after_steam_update() -> Self {
             let test = Self::empty();
-            write_build(&test.path("7.vpk"), "old");
-            write_official_set(test.temp.path(), ID);
-            fs::write(test.path("7.vpk.bak"), "backup").unwrap();
+            write_build(&test.path(&build_name()), "old");
+            write_official_set(test.temp.path(), WORKSHOP_ID);
+            fs::write(test.path(&backup_name()), "backup").unwrap();
             test
         }
 
@@ -390,29 +401,29 @@ mod tests {
     fn removes_only_what_steam_left() {
         let test = TestFolder::after_steam_update();
         let contents = test.folder.inspect().unwrap();
-        assert_eq!(contents.build, Some(test.path("7.vpk")));
+        assert_eq!(contents.build, Some(test.path(&build_name())));
         assert!(contents.has_official_pack);
         remove_files(&contents.leftovers).unwrap();
-        assert_eq!(test.names(), ["7.vpk", "7.vpk.bak"]);
+        assert_eq!(test.names(), [build_name(), backup_name()]);
         assert!(test.folder.inspect().unwrap().leftovers.is_empty());
     }
 
     #[test]
     fn the_newer_of_two_builds_counts() {
         let test = TestFolder::empty();
-        write_build(&test.path("7_dir.vpk"), "a");
-        write_build(&test.path("7.vpk"), "b");
-        for (newer, older) in [("7.vpk", "7_dir.vpk"), ("7_dir.vpk", "7.vpk")] {
+        write_build(&test.path(&index_name()), "a");
+        write_build(&test.path(&build_name()), "b");
+        for (newer, older) in [(build_name(), index_name()), (index_name(), build_name())] {
             let hour_ago = SystemTime::now() - Duration::from_secs(3600);
-            let set_modified = |name, time| {
+            let set_modified = |name: &str, time| {
                 let file = OpenOptions::new().write(true).open(test.path(name));
                 file.unwrap().set_modified(time).unwrap();
             };
-            set_modified(older, hour_ago);
-            set_modified(newer, SystemTime::now());
+            set_modified(&older, hour_ago);
+            set_modified(&newer, SystemTime::now());
             let contents = test.folder.inspect().unwrap();
-            assert_eq!(contents.build, Some(test.path(newer)));
-            assert_eq!(contents.leftovers, [test.path(older)]);
+            assert_eq!(contents.build, Some(test.path(&newer)));
+            assert_eq!(contents.leftovers, [test.path(&older)]);
         }
     }
 
@@ -420,25 +431,28 @@ mod tests {
     fn a_large_build_replaces_everything_with_its_own_set() {
         let test = TestFolder::after_steam_update();
         let index = test.path("index");
+        let (part, part_data) = (1, b"part one");
         let files = [
-            TestFile { path: "vpkeditor/preset.json", data: b"{}", part: None },
-            TestFile { path: "a/b.txt", data: b"part one", part: Some(1) },
+            TestFile { path: vpk::RECIPE_PATH, data: b"{}", part: None },
+            TestFile { path: "a/b.txt", data: part_data, part: Some(part) },
         ];
         write_vpk_set(&index, &files);
         let index_data = fs::read(&index).unwrap();
         fs::remove_file(index).unwrap();
 
         let download = test.folder.download_path().unwrap();
-        zip_with(&download, &[("123_dir.vpk", &index_data), ("123_001.vpk", b"part one")]);
+        // The site names the files after the build, not after the workshop item.
+        let (index_file, part_file) = (vpk::index_name("build"), vpk::part_name("build", part));
+        zip_with(&download, &[(&index_file, &index_data), (&part_file, part_data)]);
         let unpacked = test.folder.unpack(&download).unwrap();
         test.folder.install(&unpacked).unwrap();
-        assert_eq!(test.names(), ["7.vpk.bak", "7_001.vpk", "7_dir.vpk"]);
+        assert_eq!(test.names(), [backup_name(), vpk::part_name(WORKSHOP_ID, part), index_name()]);
         assert!(test.folder.inspect().unwrap().leftovers.is_empty());
     }
 
     #[test]
     fn refuses_a_zip_with_other_files() {
-        for name in ["../7_dir.vpk.exe", r"..\evil_dir.dll", "readme.txt"] {
+        for name in ["../pack_dir.vpk.exe", r"..\evil_dir.dll", "readme.txt"] {
             let test = TestFolder::empty();
             let download = test.folder.download_path().unwrap();
             zip_with(&download, &[(name, b"x")]);
@@ -451,7 +465,7 @@ mod tests {
         let test = TestFolder::after_steam_update();
         let names = test.names();
         let leftovers = test.folder.inspect().unwrap().leftovers;
-        let in_use = File::open(test.path("7_000.vpk")).unwrap();
+        let in_use = File::open(test.path(&vpk::part_name(WORKSHOP_ID, 0))).unwrap();
         assert!(remove_files(&leftovers).unwrap_err().is::<PackInUse>());
 
         let download = test.folder.download_path().unwrap();
@@ -467,7 +481,7 @@ mod tests {
     #[test]
     fn a_locked_build_is_not_mistaken_for_a_missing_one() {
         let test = TestFolder::after_steam_update();
-        let lock = OpenOptions::new().read(true).share_mode(0).open(test.path("7.vpk")).unwrap();
+        let lock = OpenOptions::new().read(true).share_mode(0).open(test.path(&build_name())).unwrap();
         assert!(test.folder.inspect().unwrap_err().is::<PackInUse>());
         drop(lock);
         assert!(test.folder.inspect().unwrap().build.is_some());
@@ -479,7 +493,7 @@ mod tests {
         for moved in 0..=4 {
             let test = TestFolder::after_steam_update();
             let download = test.folder.download_path().unwrap();
-            write_build(&download.with_file_name("7.vpk"), "new");
+            write_build(&download.with_file_name(build_name()), "new");
             fs::create_dir_all(test.folder.replaced_folder()).unwrap();
             for file in test.folder.pack_files().iter().take(moved) {
                 fs::rename(file, moved_to(file, &test.folder.replaced_folder())).unwrap();
@@ -492,11 +506,11 @@ mod tests {
     #[test]
     fn a_finished_install_is_kept() {
         let test = TestFolder::empty();
-        write_build(&test.path("7.vpk"), "new");
+        write_build(&test.path(&build_name()), "new");
         test.folder.download_path().unwrap();
         fs::create_dir_all(test.folder.replaced_folder()).unwrap();
-        write_official_set(&test.folder.replaced_folder(), ID);
+        write_official_set(&test.folder.replaced_folder(), WORKSHOP_ID);
         test.folder.recover().unwrap();
-        assert_eq!(test.names(), ["7.vpk"]);
+        assert_eq!(test.names(), [build_name()]);
     }
 }

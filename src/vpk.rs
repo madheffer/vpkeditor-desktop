@@ -1,6 +1,7 @@
 //! Reads VPK files: checks that a pack is whole and finds the recipe a build carries.
 
 use std::collections::BTreeSet;
+use std::fmt::Display;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,25 @@ const ENTRY_TERMINATOR: u16 = 0xFFFF;
 /// Marks an entry whose data is in the index file itself.
 const STORED_IN_INDEX: u16 = 0x7FFF;
 const MAX_TREE_SIZE: u32 = 256 * 1024 * 1024;
-const RECIPE_PATHS: [&str; 2] = ["vpkeditor/preset.json", "vpkstuff/preset.json"];
+pub const RECIPE_PATH: &str = "vpkeditor/preset.json";
+const OLD_RECIPE_PATH: &str = "vpkstuff/preset.json";
+pub const EXTENSION: &str = ".vpk";
+pub const INDEX_SUFFIX: &str = "_dir.vpk";
+
+/// `id.vpk`, a pack in one file.
+pub fn single_name(id: impl Display) -> String {
+    format!("{id}{EXTENSION}")
+}
+
+/// `id_dir.vpk`, the index of a pack in several files.
+pub fn index_name(id: impl Display) -> String {
+    format!("{id}{INDEX_SUFFIX}")
+}
+
+/// `id_000.vpk`, one of the files an index refers to.
+pub fn part_name(id: impl Display, part: u16) -> String {
+    format!("{id}_{part:03}{EXTENSION}")
+}
 
 #[derive(Debug)]
 struct Entry {
@@ -71,8 +90,8 @@ impl Directory {
         if part == STORED_IN_INDEX {
             return None;
         }
-        let base = self.path.file_name()?.to_str()?.strip_suffix("_dir.vpk")?;
-        Some(self.path.with_file_name(format!("{base}_{part:03}.vpk")))
+        let id = self.path.file_name()?.to_str()?.strip_suffix(INDEX_SUFFIX)?;
+        Some(self.path.with_file_name(part_name(id, part)))
     }
 
     fn data_location(&self, entry: &Entry) -> Result<(PathBuf, u64)> {
@@ -89,7 +108,9 @@ impl Directory {
     }
 
     fn recipe_entry(&self) -> Option<&Entry> {
-        RECIPE_PATHS.iter().find_map(|path| self.entries.iter().find(|entry| entry.path == *path))
+        [RECIPE_PATH, OLD_RECIPE_PATH]
+            .iter()
+            .find_map(|path| self.entries.iter().find(|entry| entry.path == *path))
     }
 
     fn read_entry(&self, entry: &Entry) -> Result<Vec<u8>> {
@@ -277,6 +298,7 @@ pub mod fixture {
 mod tests {
     use super::fixture::{write_vpk, write_vpk_set, TestFile};
     use super::*;
+    use crate::steam::fixture::WORKSHOP_ID;
 
     #[test]
     fn reads_files_and_the_recipe() {
@@ -285,7 +307,7 @@ mod tests {
         write_vpk(
             &path,
             &[
-                ("vpkeditor/preset.json", br#"{"tweaks":{"a":1}}"#),
+                (RECIPE_PATH, br#"{"tweaks":{"a":1}}"#),
                 ("Models/Thing.vmdl_c", b"hello"),
                 ("readme", b"no extension"),
             ],
@@ -294,7 +316,7 @@ mod tests {
         verify(&path).unwrap();
         let directory = Directory::read(&path).unwrap();
         let paths: Vec<_> = directory.entries.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(paths, ["vpkeditor/preset.json", "models/thing.vmdl_c", "readme"]);
+        assert_eq!(paths, [RECIPE_PATH, "models/thing.vmdl_c", "readme"]);
         assert_eq!(directory.read_entry(&directory.entries[1]).unwrap(), b"hello");
         assert_eq!(read_recipe(&path).unwrap().unwrap()["tweaks"]["a"], 1);
     }
@@ -336,14 +358,16 @@ mod tests {
     #[test]
     fn a_set_needs_every_part() {
         let temp = tempfile::tempdir().unwrap();
-        let index = temp.path().join("7_dir.vpk");
-        let part = temp.path().join("7_002.vpk");
-        let file = TestFile { path: "a/b.txt", data: b"12345", part: Some(2) };
+        let part_number = 2;
+        let data = b"12345";
+        let index = temp.path().join(index_name(WORKSHOP_ID));
+        let part = temp.path().join(part_name(WORKSHOP_ID, part_number));
+        let file = TestFile { path: "a/b.txt", data, part: Some(part_number) };
         write_vpk_set(&index, &[file]);
 
         assert_eq!(Directory::read(&index).unwrap().part_paths(), std::slice::from_ref(&part));
         assert!(verify(&index).is_err());
-        std::fs::write(&part, b"12345").unwrap();
+        std::fs::write(&part, data).unwrap();
         verify(&index).unwrap();
     }
 }

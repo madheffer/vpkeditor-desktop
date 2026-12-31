@@ -3,7 +3,7 @@
 use std::{env, mem, ptr};
 
 use anyhow::{bail, ensure, Result};
-use windows_sys::core::w;
+use windows_sys::core::{w, PCWSTR};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -15,6 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 use winreg::RegKey;
 
+const INSTANCE_NAME: PCWSTR = w!("VpkEditorTray");
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "VpkEditor";
 /// `ShellExecuteW` reports success with any value above this.
@@ -28,7 +29,7 @@ pub fn to_wide(text: &str) -> Vec<u16> {
 pub fn claim_single_instance() -> bool {
     // SAFETY: the name is a static null-terminated string.
     unsafe {
-        CreateMutexW(ptr::null(), 0, w!("VpkEditorTray"));
+        CreateMutexW(ptr::null(), 0, INSTANCE_NAME);
         GetLastError() != ERROR_ALREADY_EXISTS
     }
 }

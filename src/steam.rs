@@ -9,6 +9,7 @@ use winreg::{RegKey, HKEY};
 use crate::storage::environment;
 use crate::vdf::{self, Value};
 
+const CS2_APP_ID: u32 = 730;
 const CS2_FILE: &str = "steamapps/common/Counter-Strike Global Offensive/game/csgo/pak01_dir.vpk";
 const DEFAULT_STEAM_FOLDER: &str = r"C:\Program Files (x86)\Steam";
 
@@ -53,13 +54,17 @@ fn libraries(steam_folder: &Path) -> Vec<PathBuf> {
 }
 
 pub fn pack_folder(library: &Path, workshop_id: u64) -> PathBuf {
-    library.join("steamapps/workshop/content/730").join(workshop_id.to_string())
+    library.join(format!("steamapps/workshop/content/{CS2_APP_ID}/{workshop_id}"))
+}
+
+/// Where Steam notes which workshop items it has downloaded.
+fn workshop_record(library: &Path) -> PathBuf {
+    library.join(format!("steamapps/workshop/appworkshop_{CS2_APP_ID}.acf"))
 }
 
 /// When the release Steam has of this item was published, in Unix seconds.
 pub fn installed_release(library: &Path, workshop_id: u64) -> Option<u64> {
-    let record = library.join("steamapps/workshop/appworkshop_730.acf");
-    let document = vdf::parse(&fs::read_to_string(record).ok()?).ok()?;
+    let document = vdf::parse(&fs::read_to_string(workshop_record(library)).ok()?).ok()?;
     document
         .object("AppWorkshop")?
         .object("WorkshopItemsInstalled")?
@@ -70,7 +75,25 @@ pub fn installed_release(library: &Path, workshop_id: u64) -> Option<u64> {
 }
 
 #[cfg(test)]
+pub mod fixture {
+    use super::*;
+
+    /// Made up, and any number works: names and paths in tests are built from it.
+    pub const WORKSHOP_ID: u64 = 9_000_000_000;
+
+    pub fn write_workshop_record(library: &Path, workshop_id: u64, release: u64) {
+        let record = workshop_record(library);
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let text = format!(
+            r#""AppWorkshop" {{ "WorkshopItemsInstalled" {{ "{workshop_id}" {{ "timeupdated" "{release}" }} }} }}"#
+        );
+        fs::write(record, text).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::fixture::{write_workshop_record, WORKSHOP_ID};
     use super::*;
 
     #[test]
@@ -90,11 +113,10 @@ mod tests {
     #[test]
     fn reads_the_release_steam_has() {
         let temp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(temp.path().join("steamapps/workshop")).unwrap();
-        assert_eq!(installed_release(temp.path(), 7), None);
-        let record = r#""AppWorkshop" { "WorkshopItemsInstalled" { "7" { "timeupdated" "1798695634" } } }"#;
-        fs::write(temp.path().join("steamapps/workshop/appworkshop_730.acf"), record).unwrap();
-        assert_eq!(installed_release(temp.path(), 7), Some(1_798_695_634));
-        assert_eq!(installed_release(temp.path(), 8), None);
+        let release = 1_798_695_634;
+        assert_eq!(installed_release(temp.path(), WORKSHOP_ID), None);
+        write_workshop_record(temp.path(), WORKSHOP_ID, release);
+        assert_eq!(installed_release(temp.path(), WORKSHOP_ID), Some(release));
+        assert_eq!(installed_release(temp.path(), WORKSHOP_ID + 1), None);
     }
 }

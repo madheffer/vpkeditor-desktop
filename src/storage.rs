@@ -219,6 +219,7 @@ fn take_blob(blob: &CRYPT_INTEGER_BLOB) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::steam::fixture::WORKSHOP_ID;
 
     #[test]
     fn the_key_is_stored_encrypted() {
@@ -230,9 +231,10 @@ mod tests {
 
     #[test]
     fn a_pack_asks_first_until_told_otherwise() {
-        let settings: Settings = serde_json::from_str(r#"{"packs":{"7":"automatic"}}"#).unwrap();
-        assert_eq!(settings.update_mode(7), UpdateMode::Automatic);
-        assert_eq!(settings.update_mode(8), UpdateMode::Ask);
+        let saved = format!(r#"{{"packs":{{"{WORKSHOP_ID}":"automatic"}}}}"#);
+        let settings: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(settings.update_mode(WORKSHOP_ID), UpdateMode::Automatic);
+        assert_eq!(settings.update_mode(WORKSHOP_ID + 1), UpdateMode::Ask);
     }
 
     #[test]

@@ -256,6 +256,7 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::steam::fixture::WORKSHOP_ID;
 
     /// Answers one request and returns it. `length` is what the answer claims to hold.
     fn serve(status: &str, length: usize, body: &'static str) -> (ApiClient, thread::JoinHandle<String>) {
@@ -282,13 +283,18 @@ mod tests {
 
     #[test]
     fn the_request_uses_the_sites_names() {
-        let request =
-            UpdateRequest { workshop_id: 7, check_only: true, steam_release: Some(5), ..Default::default() };
+        let steam_release = 1_798_695_634;
+        let request = UpdateRequest {
+            workshop_id: WORKSHOP_ID,
+            check_only: true,
+            steam_release: Some(steam_release),
+            ..Default::default()
+        };
         assert_eq!(
             serde_json::to_value(request).unwrap(),
             json!({
-                "workshopId": 7, "jobId": null, "sha256": null, "recipe": null, "toPack": null,
-                "missing": false, "check": true, "steamUpdatedAt": 5
+                "workshopId": WORKSHOP_ID, "jobId": null, "sha256": null, "recipe": null, "toPack": null,
+                "missing": false, "check": true, "steamUpdatedAt": steam_release
             })
         );
     }

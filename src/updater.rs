@@ -574,11 +574,12 @@ mod tests {
     use super::*;
     use crate::api::Build;
     use crate::pack_folder::fixture::{file_names, write_build, write_official_set};
+    use crate::steam::fixture::{write_workshop_record, WORKSHOP_ID};
 
     /// The records folder is shared by the whole test run, so every test uses its own workshop id.
     fn unused_workshop_id() -> u64 {
         static CONFIG_FOLDER: OnceLock<tempfile::TempDir> = OnceLock::new();
-        static NEXT_ID: AtomicU64 = AtomicU64::new(9_000_000_000);
+        static NEXT_ID: AtomicU64 = AtomicU64::new(WORKSHOP_ID);
         CONFIG_FOLDER.get_or_init(|| {
             let folder = tempfile::tempdir().unwrap();
             std::env::set_var("VPKEDITOR_CONFIG_DIR", folder.path());
@@ -672,8 +673,10 @@ mod tests {
         }
     }
 
+    /// Far enough away that no test gets this id as its own.
     fn other_pack(workshop_id: u64) -> u64 {
-        workshop_id + 1_000_000
+        const DISTANCE: u64 = 1_000_000;
+        workshop_id + DISTANCE
     }
 
     struct TestPc {
@@ -715,15 +718,11 @@ mod tests {
         }
 
         fn build_path(&self) -> PathBuf {
-            self.folder().join(format!("{}.vpk", self.workshop_id))
+            self.folder().join(vpk::single_name(self.workshop_id))
         }
 
         fn set_steam_release(&self, release: u64) {
-            let record = format!(
-                r#""AppWorkshop" {{ "WorkshopItemsInstalled" {{ "{}" {{ "timeupdated" "{release}" }} }} }}"#,
-                self.workshop_id
-            );
-            fs::write(self.temp.path().join("steamapps/workshop/appworkshop_730.acf"), record).unwrap();
+            write_workshop_record(self.temp.path(), self.workshop_id, release);
         }
 
         fn steam_downloads(&self, release: u64) {
@@ -765,7 +764,7 @@ mod tests {
         }
 
         fn assert_only_the_build_is_left(&self) {
-            assert_eq!(file_names(&self.folder()), [format!("{}.vpk", self.workshop_id)]);
+            assert_eq!(file_names(&self.folder()), [vpk::single_name(self.workshop_id)]);
         }
 
         fn request_count(&self) -> usize {
@@ -971,7 +970,7 @@ mod tests {
         pc.settings.packs.insert(to_id, UpdateMode::Off);
         pc.updater.copy_changes(pc.workshop_id, &format!("p{to_id}")).unwrap();
         pc.settle();
-        assert_eq!(file_names(&steam::pack_folder(pc.temp.path(), to_id)), [format!("{to_id}.vpk")]);
+        assert_eq!(file_names(&steam::pack_folder(pc.temp.path(), to_id)), [vpk::single_name(to_id)]);
         assert_eq!(pc.installed_version(), "r1");
         let notices = pc.updater.take_notices();
         assert!(matches!(&notices[..], [Notice::Updated { name, .. }] if *name == format!("Pack {to_id}")));

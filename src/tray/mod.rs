@@ -25,6 +25,7 @@ use crate::updater::{PackState, PackStatus};
 use crate::windows;
 
 const APP_NAME: &str = "VPK Editor";
+const WINDOW_TITLE: PCWSTR = w!("VPK Editor");
 const WINDOW_CLASS: PCWSTR = w!("VpkEditorTray");
 const ICON_MESSAGE: u32 = WM_APP + 1;
 const VIEW_CHANGED: u32 = WM_APP + 2;
@@ -158,7 +159,7 @@ unsafe fn create_window() -> HWND {
     CreateWindowExW(
         0,
         WINDOW_CLASS,
-        w!("VPK Editor"),
+        WINDOW_TITLE,
         0,
         0,
         0,
@@ -279,7 +280,7 @@ fn confirm_replacing(window: HWND, pack_name: &str) -> bool {
     ));
     let style = MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND;
     // SAFETY: both strings are null-terminated and outlive the call.
-    unsafe { MessageBoxW(window, question.as_ptr(), w!("VPK Editor"), style) == IDYES }
+    unsafe { MessageBoxW(window, question.as_ptr(), WINDOW_TITLE, style) == IDYES }
 }
 
 #[cfg(test)]

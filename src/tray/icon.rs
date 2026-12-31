@@ -85,12 +85,13 @@ mod tests {
 
     #[test]
     fn long_text_is_cut_between_characters() {
-        let mut buffer = [7; 4];
-        copy_truncated("ab", &mut buffer);
-        assert_eq!(buffer, [97, 98, 0, 0]);
-        copy_truncated("abcdef", &mut buffer);
-        assert_eq!(buffer, [97, 98, 99, 0]);
-        copy_truncated("ab😀", &mut buffer);
-        assert_eq!(buffer, [97, 98, 0, 0]);
+        let copy = |text| {
+            let mut buffer = [u16::MAX; 4];
+            copy_truncated(text, &mut buffer);
+            String::from_utf16(&buffer).unwrap()
+        };
+        assert_eq!(copy("ab"), "ab\0\0");
+        assert_eq!(copy("abcdef"), "abc\0");
+        assert_eq!(copy("ab😀"), "ab\0\0");
     }
 }
