@@ -121,6 +121,7 @@ pub struct ApiClient {
 impl ApiClient {
     pub fn new(base_url: &str, key: Option<String>) -> Self {
         let agent = ureq::AgentBuilder::new()
+            .https_only(!is_on_this_pc(base_url))
             .user_agent(concat!("VpkEditorDesktop/", env!("CARGO_PKG_VERSION")))
             .timeout_connect(CONNECT_TIMEOUT)
             .timeout_read(READ_TIMEOUT)
@@ -175,14 +176,19 @@ impl ApiClient {
     }
 
     /// Trades the code from a browser sign-in for this PC's own key.
-    pub fn exchange_code(&self, code: &str) -> Result<String> {
+    pub fn exchange_code(&self, code: &str, verifier: &str) -> Result<String> {
         #[derive(Deserialize)]
         struct Device {
             token: String,
         }
-        let body = json!({ "code": code });
+        let body = json!({ "code": code, "codeVerifier": verifier });
         let device: Device = self.send_for_json("POST", "/v1/devices/exchange", Some(body))?;
         Ok(device.token)
+    }
+
+    /// Ends this PC's key, so a copy of it is worthless too.
+    pub fn sign_out(&self) -> Result<()> {
+        self.send("DELETE", "/v1/devices/current", None).map(drop)
     }
 }
 
@@ -234,6 +240,12 @@ impl Api for ApiClient {
         ensure!(size.is_none_or(|size| size == received), "The download was interrupted.");
         Ok(format!("{:x}", hasher.finalize()))
     }
+}
+
+/// Only a test server on the same PC may be reached without encryption.
+fn is_on_this_pc(url: &str) -> bool {
+    let host = url.strip_prefix("http://").and_then(|rest| rest.split(['/', ':']).next());
+    host.is_some_and(|host| host == "127.0.0.1" || host == "localhost" || host.ends_with(".localhost"))
 }
 
 pub fn sha256_of_file(path: &Path) -> Result<String> {
@@ -330,6 +342,41 @@ mod tests {
 
         let (client, _) = serve("503 Paused", 20, "{\"detail\":\"Paused.\"}");
         assert_eq!(client.packs().unwrap_err().to_string(), "Paused.");
+    }
+
+    #[test]
+    fn nothing_leaves_the_pc_unencrypted() {
+        assert!(is_on_this_pc("http://127.0.0.1:8080/"));
+        assert!(is_on_this_pc("http://api.localhost:8080"));
+        assert!(!is_on_this_pc("https://localhost"));
+        assert!(!is_on_this_pc("http://localhost.example.com"));
+        assert!(!is_on_this_pc("http://localhost@example.com"));
+        assert!(ApiClient::new("http://example.com", Some("key".into())).packs().is_err());
+    }
+
+    #[test]
+    fn the_key_does_not_follow_a_redirect() {
+        let storage = TcpListener::bind("127.0.0.1:0").unwrap();
+        let location = format!("http://{}/file", storage.local_addr().unwrap());
+        let site = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = ApiClient::new(&format!("http://{}", site.local_addr().unwrap()), Some("key".into()));
+        let answer = |listener: TcpListener, answer: String| {
+            thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = vec![0; 4096];
+                let length = stream.read(&mut request).unwrap();
+                stream.write_all(answer.as_bytes()).unwrap();
+                String::from_utf8_lossy(&request[..length]).into_owned()
+            })
+        };
+        let site =
+            answer(site, format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"));
+        let storage = answer(storage, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc".into());
+
+        let temp = tempfile::tempdir().unwrap();
+        client.download("abc", &temp.path().join("download"), &|_| {}).unwrap();
+        assert!(site.join().unwrap().contains("Bearer key"));
+        assert!(!storage.join().unwrap().to_lowercase().contains("authorization"));
     }
 
     #[test]

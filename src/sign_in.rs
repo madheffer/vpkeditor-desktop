@@ -1,4 +1,4 @@
-//! Signs in through the browser, which hands a one-time code to a local port opened for it.
+//! Signs in through the browser, which hands a one-time code to a local port opened for it (RFC 8252 with PKCE).
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -6,6 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use sha2::{Digest, Sha256};
 
 use crate::api::ApiClient;
 use crate::windows;
@@ -14,14 +16,13 @@ const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(180);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_REQUEST_LINE: u64 = 8 * 1024;
-const URL_SAFE_CHARACTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// Waits for the player to finish in the browser and returns this PC's key.
 pub fn sign_in(api_url: &str, site_url: &str) -> Result<String> {
     let listener = CallbackListener::start()?;
     windows::open_in_browser(&listener.authorize_url(site_url))?;
     let code = listener.wait_for_code(SIGN_IN_TIMEOUT)?;
-    ApiClient::new(api_url, None).exchange_code(&code)
+    ApiClient::new(api_url, None).exchange_code(&code, &listener.verifier)
 }
 
 struct CallbackListener {
@@ -29,6 +30,8 @@ struct CallbackListener {
     port: u16,
     /// Only a callback that repeats this belongs to our own request.
     state: String,
+    /// Proves to the site that the code is ours. Only its hash goes through the browser.
+    verifier: String,
 }
 
 impl CallbackListener {
@@ -36,15 +39,21 @@ impl CallbackListener {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .context("A local port for the sign-in could not be opened.")?;
         listener.set_nonblocking(true)?;
-        Ok(Self { port: listener.local_addr()?.port(), listener, state: random_state()? })
+        Ok(Self {
+            port: listener.local_addr()?.port(),
+            listener,
+            state: random_text()?,
+            verifier: random_text()?,
+        })
     }
 
     fn authorize_url(&self, site_url: &str) -> String {
         format!(
-            "{}/desktop/authorize?port={}&state={}",
+            "{}/desktop/authorize?port={}&state={}&code_challenge={}",
             site_url.trim_end_matches('/'),
             self.port,
-            self.state
+            self.state,
+            challenge(&self.verifier)
         )
     }
 
@@ -103,9 +112,12 @@ impl CallbackListener {
     }
 }
 
-fn random_state() -> Result<String> {
-    let bytes: [u8; 24] = windows::random_bytes()?;
-    Ok(bytes.iter().map(|byte| char::from(URL_SAFE_CHARACTERS[usize::from(byte % 64)])).collect())
+fn random_text() -> Result<String> {
+    Ok(URL_SAFE_NO_PAD.encode(windows::random_bytes::<32>()?))
+}
+
+fn challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier))
 }
 
 fn percent_decode(text: &str) -> String {
@@ -179,13 +191,28 @@ mod tests {
     }
 
     #[test]
-    fn the_link_carries_the_port_and_a_new_state() {
+    fn the_link_carries_what_the_site_needs_but_not_the_verifier() {
         let listener = CallbackListener::start().unwrap();
-        let expected =
-            format!("https://example.com/desktop/authorize?port={}&state={}", listener.port, listener.state);
-        assert_eq!(listener.authorize_url("https://example.com/"), expected);
-        assert_eq!(listener.state.len(), 24);
-        assert_ne!(listener.state, random_state().unwrap());
+        let url = listener.authorize_url("https://example.com/");
+        let expected = format!(
+            "https://example.com/desktop/authorize?port={}&state={}&code_challenge={}",
+            listener.port,
+            listener.state,
+            challenge(&listener.verifier)
+        );
+        assert_eq!(url, expected);
+        assert!(!url.contains(&listener.verifier));
+        assert_ne!(listener.state, listener.verifier);
+        assert_ne!(listener.state, random_text().unwrap());
+    }
+
+    #[test]
+    fn the_challenge_follows_the_standard() {
+        // RFC 7636, appendix B.
+        assert_eq!(
+            challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
     }
 
     #[test]

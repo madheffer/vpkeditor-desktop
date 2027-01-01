@@ -9,7 +9,7 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::{lock, Action, App, Command, Notification, View, VIEW_CHANGED};
-use crate::api::{self, ApiClient};
+use crate::api::{self, ApiClient, ApiError};
 use crate::messages::announce;
 use crate::updater::{Notice, PackState, PackStatus, Updater};
 use crate::{sign_in, steam, storage, windows};
@@ -169,13 +169,26 @@ impl Worker {
             }
             Command::SignIn => self.start_sign_in(),
             Command::SignInFinished { attempt, result } => self.finish_sign_in(attempt, result),
-            Command::SignOut => {
-                if let Err(error) = storage::delete_key() {
-                    self.reporter.notify(Notification::new("You are not signed out", error.to_string()));
-                }
-                self.updater = None;
-            }
+            Command::SignOut => self.sign_out(),
             Command::SettingsChanged => {}
+        }
+    }
+
+    fn sign_out(&mut self) {
+        let key = storage::load_key();
+        self.updater = None;
+        if let Err(error) = storage::delete_key() {
+            self.reporter.notify(Notification::new("You are not signed out", error.to_string()));
+            return;
+        }
+        let Some(key) = key else { return };
+        let result = ApiClient::new(&storage::api_url(), Some(key)).sign_out();
+        // A key the site no longer knows is as signed out as it gets.
+        if result.is_err_and(|error| error.downcast_ref() != Some(&ApiError::SignedOut)) {
+            self.reporter.notify(Notification::new(
+                "Signed out on this PC only",
+                String::from("The site could not be reached. Sign this PC out on your Account page."),
+            ));
         }
     }
 

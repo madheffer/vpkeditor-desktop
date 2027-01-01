@@ -31,7 +31,7 @@ setting and its own updates.
   for that pack and `publish_data.txt` are removed once your build is on the release they hold. If a swap is cut off,
   the next start undoes it.
 - **Keeps** its settings, your sign-in and what it knows about your builds in `%APPDATA%\VpkEditor`. The sign-in is
-  encrypted by Windows for your account.
+  encrypted by Windows for your account, and signing out also ends it on the site.
 - **Starts with Windows** only if you turn that on in the menu.
 - Never touches the game's own files or its memory, and needs no driver or admin rights.
 
@@ -39,7 +39,7 @@ setting and its own updates.
 
 Only to `vpkeditor.xyz`: your sign-in key, the workshop id of a pack you have a build in, the number or SHA-256 of that
 build, the settings saved inside it (`vpkeditor/preset.json`), and the release Steam has. The site needs these to
-rebuild it. There is no analytics. Finished builds are downloaded from the site or its file storage.
+rebuild it. Everything goes over HTTPS, and the app refuses anything else. There is no analytics. Finished builds are downloaded from the site or its file storage.
 
 The site itself is not part of this repository. The app cannot build a pack on its own.
 
