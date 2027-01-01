@@ -16,6 +16,9 @@ Each pack has its own setting:
 - **Ask me first** (the default): you get a notification, and nothing happens until you click it.
 - **Off**: the pack is left alone.
 
+CS2 locks a pack while you are on a server that uses it, so nothing is swapped during a game. The new build is
+downloaded and checked while you play, and goes in a few seconds after you leave. Join again to load it.
+
 The packs are independent: with a GFL and a Mapeadores build installed, each has its own line in the menu, its own
 setting and its own updates.
 

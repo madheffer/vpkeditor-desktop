@@ -8,9 +8,10 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+use windows_sys::Win32::Storage::FileSystem::DELETE;
 use zip::ZipArchive;
 
 use crate::vpk;
@@ -216,6 +217,8 @@ impl PackFolder {
                     fs::rename(to, from)
                         .with_context(|| format!("{} could not be put back.", from.display()))?;
                 }
+                // The game can take the pack between the check above and this.
+                ensure!(!is_in_use(&error), PackInUse);
                 bail!("{} could not be replaced ({error}).", from.display());
             }
             done.push((to, from));
@@ -262,9 +265,10 @@ pub fn remove_files(files: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Asks Windows for the right to move each file, which it refuses while CS2 has one open.
 fn ensure_not_in_use(files: &[PathBuf]) -> Result<()> {
     for file in files {
-        match OpenOptions::new().write(true).share_mode(0).open(file) {
+        match OpenOptions::new().access_mode(DELETE).open(file) {
             Err(error) if is_in_use(&error) => bail!(PackInUse),
             Err(error) if error.kind() != ErrorKind::NotFound => {
                 bail!("{} cannot be replaced ({error}).", file.display())
@@ -303,8 +307,15 @@ fn moved_to(file: &Path, folder: &Path) -> PathBuf {
 
 #[cfg(test)]
 pub mod fixture {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
     use super::*;
     use crate::vpk::fixture::write_vpk;
+
+    /// Opens a pack the way CS2 does: others may read it, but not move or delete it.
+    pub fn open_like_cs2(path: &Path) -> File {
+        OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(path).unwrap()
+    }
 
     pub fn file_names(folder: &Path) -> Vec<String> {
         let mut names: Vec<_> = fs::read_dir(folder)
@@ -336,7 +347,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
-    use super::fixture::{file_names, write_build, write_official_set};
+    use super::fixture::{file_names, open_like_cs2, write_build, write_official_set};
     use super::*;
     use crate::steam::fixture::WORKSHOP_ID;
     use crate::vpk::fixture::{write_vpk_set, TestFile};
@@ -460,7 +471,7 @@ mod tests {
         let test = TestFolder::after_steam_update();
         let names = test.names();
         let leftovers = test.folder.inspect().unwrap().leftovers;
-        let in_use = File::open(test.path(&vpk::part_name(WORKSHOP_ID, 0))).unwrap();
+        let in_use = open_like_cs2(&test.path(&vpk::part_name(WORKSHOP_ID, 0)));
         assert!(remove_files(&leftovers).unwrap_err().is::<PackInUse>());
 
         let download = test.folder.download_path().unwrap();

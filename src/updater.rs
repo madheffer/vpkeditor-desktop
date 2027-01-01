@@ -15,6 +15,8 @@ use crate::{steam, vpk};
 const PACK_LIST_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const RETRY_DELAY: Duration = Duration::from_secs(60);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
+/// CS2 lets go of a pack for a moment when it reloads its addons, which is not leaving the server.
+const LEFT_SERVER_AFTER: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum PackState {
@@ -30,6 +32,9 @@ pub enum PackState {
     Building(u8),
     Downloading(u8),
     InUse,
+    /// The new build is downloaded, and goes in once the player leaves the server.
+    Ready,
+    Installing,
     /// Only the player can settle this, on the site.
     NeedsSite,
     Failed(String),
@@ -38,9 +43,14 @@ pub enum PackState {
 }
 
 impl PackState {
-    /// The next step comes by itself within seconds.
+    /// The next step comes by itself.
     pub fn is_active(&self) -> bool {
-        matches!(self, Self::Checking | Self::Building(_) | Self::Downloading(_))
+        self.is_waiting_to_swap() || matches!(self, Self::Checking | Self::Building(_) | Self::Downloading(_))
+    }
+
+    /// Only the game decides when the next step comes.
+    pub fn is_waiting_to_swap(&self) -> bool {
+        matches!(self, Self::Ready | Self::Installing)
     }
 }
 
@@ -84,6 +94,8 @@ struct Session {
     pause: Option<Pause>,
     failures: u32,
     unpacked: Option<Vec<PathBuf>>,
+    /// Since when the game has left the pack alone.
+    free_since: Option<Instant>,
     sha256: Option<(FileStamp, String)>,
 }
 
@@ -96,6 +108,7 @@ pub struct Updater<A> {
     sessions: BTreeMap<u64, Session>,
     notices: Vec<Notice>,
     on_download: Box<dyn Fn(u64, u8) + Send>,
+    left_server_after: Duration,
 }
 
 impl<A: Api> Updater<A> {
@@ -110,6 +123,7 @@ impl<A: Api> Updater<A> {
             sessions: BTreeMap::new(),
             notices: Vec::new(),
             on_download: Box::new(on_download),
+            left_server_after: LEFT_SERVER_AFTER,
         }
     }
 
@@ -256,8 +270,7 @@ impl<A: Api> Updater<A> {
         let situation = self.situation(workshop_id, file);
         if !requested {
             if !is_missing && is_on_newest_release(&record, &situation) {
-                pack_folder::remove_files(&contents.leftovers)?;
-                return Ok(Some(PackState::Current));
+                return self.remove_leftovers(workshop_id, folder, &contents).map(Some);
             }
             if let Some((answered, state)) = &self.session(workshop_id).answer {
                 let may_go_ahead = *state == PackState::UpdateReady && mode == UpdateMode::Automatic;
@@ -268,7 +281,14 @@ impl<A: Api> Updater<A> {
         }
         let check_only = mode == UpdateMode::Ask && !requested;
         let ask = |updater: &mut Self| {
-            updater.request_update(workshop_id, record, &contents, situation.steam_release, check_only)
+            updater.request_update(
+                workshop_id,
+                folder,
+                record,
+                &contents,
+                situation.steam_release,
+                check_only,
+            )
         };
         self.with_retries(workshop_id, ask).map(Some)
     }
@@ -308,6 +328,7 @@ impl<A: Api> Updater<A> {
     fn request_update(
         &mut self,
         workshop_id: u64,
+        folder: &PackFolder,
         mut record: PackRecord,
         contents: &Contents,
         steam_release: Option<u64>,
@@ -339,8 +360,7 @@ impl<A: Api> Updater<A> {
                 record.steam_release = steam_release;
                 record.save(workshop_id)?;
                 self.session(workshop_id).failures = 0;
-                pack_folder::remove_files(&contents.leftovers)?;
-                Ok(PackState::Current)
+                self.remove_leftovers(workshop_id, folder, contents)
             }
             UpdateStatus::Outdated => {
                 let name = self.pack_name(workshop_id);
@@ -352,6 +372,38 @@ impl<A: Api> Updater<A> {
                 Ok(self.leave_to_player(workshop_id, record.file, detail))
             }
         }
+    }
+
+    /// Removes what Steam left next to a build that is up to date.
+    fn remove_leftovers(
+        &mut self,
+        workshop_id: u64,
+        folder: &PackFolder,
+        contents: &Contents,
+    ) -> Result<PackState> {
+        if !contents.leftovers.is_empty() {
+            if !self.has_left_server(workshop_id, folder)? {
+                return Ok(PackState::Installing);
+            }
+            pack_folder::remove_files(&contents.leftovers)?;
+        }
+        Ok(PackState::Current)
+    }
+
+    /// True once the game has left the pack alone for long enough. An error while it is in use.
+    fn has_left_server(&mut self, workshop_id: u64, folder: &PackFolder) -> Result<bool> {
+        let result = folder.ensure_not_in_use();
+        let left_server_after = self.left_server_after;
+        let free_since = &mut self.session(workshop_id).free_since;
+        if result.is_err() {
+            *free_since = None;
+        }
+        result?;
+        let has_left = free_since.get_or_insert_with(Instant::now).elapsed() >= left_server_after;
+        if has_left {
+            *free_since = None;
+        }
+        Ok(has_left)
     }
 
     fn leave_to_player(&mut self, workshop_id: u64, file: Option<FileStamp>, detail: String) -> PackState {
@@ -411,6 +463,9 @@ impl<A: Api> Updater<A> {
         mut record: PackRecord,
         pending: PendingBuild,
     ) -> Result<PackState> {
+        if self.pack(workshop_id).is_some_and(|pack| pack.updated_at != pending.site_release) {
+            return self.drop_outdated_build(workshop_id, record, &pending);
+        }
         if self.session(workshop_id).unpacked.is_none() {
             let build = match self.api.build(&pending.job_id) {
                 Err(error) => return Err(self.forget_expired_build(workshop_id, record, &pending, error)),
@@ -428,7 +483,6 @@ impl<A: Api> Updater<A> {
                     return Ok(self.leave_to_player(workshop_id, record.file, detail));
                 }
             }
-            folder.ensure_not_in_use()?;
             let path = folder.download_path()?;
             let on_progress = |percent| (self.on_download)(workshop_id, percent);
             let sha256 = match self.api.download(&pending.job_id, &path, &on_progress) {
@@ -440,6 +494,21 @@ impl<A: Api> Updater<A> {
             self.session(workshop_id).unpacked = Some(folder.unpack(&path)?);
         }
         self.install(workshop_id, folder, pending)
+    }
+
+    /// A newer release came out before this build went in, so the next step asks for one on that.
+    fn drop_outdated_build(
+        &mut self,
+        workshop_id: u64,
+        mut record: PackRecord,
+        pending: &PendingBuild,
+    ) -> Result<PackState> {
+        record.pending = None;
+        record.save(workshop_id)?;
+        let session = self.session(workshop_id);
+        session.requested |= pending.requested;
+        session.unpacked = None;
+        Ok(PackState::Checking)
     }
 
     /// Drops a build the site no longer has, so the next step asks for a new one.
@@ -460,11 +529,18 @@ impl<A: Api> Updater<A> {
 
     fn install(&mut self, workshop_id: u64, folder: &PackFolder, pending: PendingBuild) -> Result<PackState> {
         let files = self.session(workshop_id).unpacked.clone().unwrap_or_default();
-        if let Err(error) = folder.install(&files) {
-            if !error.is::<PackInUse>() {
+        let result = match self.has_left_server(workshop_id, folder) {
+            Ok(true) => folder.install(&files),
+            Ok(false) => return Ok(PackState::Installing),
+            Err(error) => Err(error),
+        };
+        match result {
+            Err(error) if error.is::<PackInUse>() => return Ok(PackState::Ready),
+            Err(error) => {
                 self.session(workshop_id).unpacked = None;
+                return Err(error);
             }
-            return Err(error);
+            Ok(()) => {}
         }
         self.sessions.remove(&workshop_id);
 
@@ -542,14 +618,14 @@ fn add_ids_to_shared_names(statuses: &mut [PackStatus]) {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::fs::{self, File};
+    use std::fs;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
 
     use super::*;
     use crate::api::Build;
-    use crate::pack_folder::fixture::{file_names, write_build, write_official_set};
+    use crate::pack_folder::fixture::{file_names, open_like_cs2, write_build, write_official_set};
     use crate::steam::fixture::{write_workshop_record, WORKSHOP_ID};
 
     /// The records folder is shared by the whole test run, so every test uses its own workshop id.
@@ -682,7 +758,8 @@ mod tests {
                 fails_builds: Cell::default(),
                 has_too_many_builds: Cell::default(),
             };
-            let updater = Updater::new(site, temp.path().into(), |_, _| {});
+            let mut updater = Updater::new(site, temp.path().into(), |_, _| {});
+            updater.left_server_after = Duration::ZERO;
             let settings = Settings { packs: BTreeMap::from([(workshop_id, mode)]) };
             let pc = Self { temp, workshop_id, updater, settings };
             pc.install_first_build(workshop_id);
@@ -922,17 +999,86 @@ mod tests {
     }
 
     #[test]
-    fn a_pack_in_use_is_updated_once_the_game_lets_go() {
+    fn a_build_is_downloaded_during_a_game_and_goes_in_after_it() {
         let mut pc = TestPc::new(UpdateMode::Automatic);
         pc.settle();
         pc.site_publishes("r2", 1);
-        let in_use = File::open(pc.build_path()).unwrap();
+        let in_use = open_like_cs2(&pc.build_path());
+        assert_eq!(pc.settle(), Some(PackState::Ready));
+        assert_eq!((pc.installed_version().as_str(), pc.site().downloads.get()), ("r1", 1));
+        assert!(pc.updater.take_notices().is_empty());
+
+        pc.site().is_offline.set(true);
+        drop(in_use);
+        assert_eq!(pc.tick(), Some(PackState::Current), "the swap needs nothing from the site");
+        assert_eq!((pc.installed_version().as_str(), pc.site().downloads.get()), ("r2", 1));
+        pc.assert_only_the_build_is_left();
+    }
+
+    #[test]
+    fn a_map_change_is_not_mistaken_for_leaving() {
+        let mut pc = TestPc::new(UpdateMode::Automatic);
+        pc.settle();
+        pc.updater.left_server_after = LEFT_SERVER_AFTER;
+        pc.site_publishes("r2", 1);
+        let first_map = open_like_cs2(&pc.build_path());
+        assert_eq!(pc.settle(), Some(PackState::Ready));
+        drop(first_map);
+        assert_eq!(pc.settle(), Some(PackState::Installing));
+        assert_eq!(pc.installed_version(), "r1");
+
+        let next_map = open_like_cs2(&pc.build_path());
+        assert_eq!(pc.settle(), Some(PackState::Ready));
+        assert_eq!(pc.updater.session(pc.workshop_id).free_since, None, "the wait starts over");
+        drop(next_map);
+        pc.settle();
+        pc.updater.left_server_after = Duration::ZERO;
+        assert_eq!(pc.settle(), Some(PackState::Current));
+        assert_eq!((pc.installed_version().as_str(), pc.site().downloads.get()), ("r2", 1));
+    }
+
+    #[test]
+    fn steams_files_stay_while_the_game_uses_them() {
+        let mut pc = TestPc::new(UpdateMode::Automatic);
+        pc.settle();
+        pc.steam_downloads(1);
+        let names = file_names(&pc.folder());
+        let in_use = open_like_cs2(&pc.folder().join(vpk::index_name(pc.workshop_id)));
         assert_eq!(pc.settle(), Some(PackState::InUse));
-        assert_eq!((pc.installed_version().as_str(), pc.site().downloads.get()), ("r1", 0));
+        assert_eq!(file_names(&pc.folder()), names);
         drop(in_use);
         assert_eq!(pc.settle(), Some(PackState::Current));
-        assert_eq!((pc.installed_version().as_str(), pc.request_count()), ("r2", 2));
+        assert_eq!(pc.updater.session(pc.workshop_id).free_since, None, "the next update waits again");
         pc.assert_only_the_build_is_left();
+    }
+
+    #[test]
+    fn a_release_during_the_game_replaces_the_waiting_build() {
+        let mut pc = TestPc::new(UpdateMode::Automatic);
+        pc.settle();
+        pc.site_publishes("r2", 1);
+        let in_use = open_like_cs2(&pc.build_path());
+        assert_eq!(pc.settle(), Some(PackState::Ready));
+        pc.site_publishes("r3", 1);
+        assert_eq!(pc.settle(), Some(PackState::Ready));
+        drop(in_use);
+        assert_eq!(pc.settle(), Some(PackState::Current));
+        assert_eq!((pc.installed_version().as_str(), pc.site().downloads.get()), ("r3", 2));
+        assert_eq!(pc.updater.take_notices().len(), 1, "the player hears of one update");
+        pc.assert_only_the_build_is_left();
+    }
+
+    #[test]
+    fn nothing_is_downloaded_during_a_game_without_the_players_word() {
+        let mut pc = TestPc::new(UpdateMode::Ask);
+        pc.settle();
+        pc.site_publishes("r2", 1);
+        let _in_use = open_like_cs2(&pc.build_path());
+        assert_eq!(pc.settle(), Some(PackState::UpdateReady));
+        assert_eq!(pc.site().downloads.get(), 0);
+        pc.updater.update_now(pc.workshop_id);
+        assert_eq!(pc.settle(), Some(PackState::Ready));
+        assert_eq!((pc.installed_version().as_str(), pc.site().downloads.get()), ("r1", 1));
     }
 
     #[test]
@@ -1019,8 +1165,8 @@ mod tests {
         let first_id = pc.workshop_id;
         pc.settle_all();
         pc.site_publishes("r2", 1);
-        let in_use = File::open(pc.build_path()).unwrap();
-        assert_eq!(pc.settle_all(), [(first_id, PackState::InUse), (other_id, PackState::Current)]);
+        let in_use = open_like_cs2(&pc.build_path());
+        assert_eq!(pc.settle_all(), [(first_id, PackState::Ready), (other_id, PackState::Current)]);
         assert_eq!((pc.version_of(first_id), pc.version_of(other_id)), ("r1".into(), "r2".into()));
         drop(in_use);
         assert_eq!(pc.settle_all(), [(first_id, PackState::Current), (other_id, PackState::Current)]);

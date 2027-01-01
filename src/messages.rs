@@ -14,6 +14,8 @@ pub fn describe(state: &PackState) -> String {
         PackState::Building(percent) => format!("Building {percent}%"),
         PackState::Downloading(percent) => format!("Downloading {percent}%"),
         PackState::InUse => "Waiting for you to leave the server".into(),
+        PackState::Ready => "Ready, goes in when you leave the server".into(),
+        PackState::Installing => "Installing".into(),
         PackState::NeedsSite => "Needs you on the site".into(),
         PackState::Failed(reason) => reason.clone(),
         PackState::SignedOut => "Sign in needed".into(),
@@ -32,7 +34,7 @@ pub fn announce(notice: &Notice, is_cs2_running: bool) -> (String, String) {
                 text.push('.');
             }
             if is_cs2_running {
-                text += " Restart CS2 to load it.";
+                text += " Join the server again to load it. If something still looks old, restart CS2.";
             }
             (format!("{name} is up to date"), text)
         }

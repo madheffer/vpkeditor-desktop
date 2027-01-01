@@ -11,11 +11,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use super::{lock, Action, App, Command, Notification, View, VIEW_CHANGED};
 use crate::api::{self, ApiClient};
 use crate::messages::announce;
-use crate::updater::{Notice, PackState, Updater};
+use crate::updater::{Notice, PackState, PackStatus, Updater};
 use crate::{sign_in, steam, storage, windows};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Time between two servers is short. Nothing goes to the site while a build waits for it.
+const SWAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -131,17 +133,13 @@ impl Worker {
         let packs = updater.tick(&settings);
         let notices = updater.take_notices();
         let is_signed_in = !updater.is_signed_out();
-        let is_active = packs.iter().any(|pack| pack.state.is_active());
+        let wait = poll_interval(&packs);
         self.reporter.change_view(|view| {
             view.packs = packs;
             view.is_signed_in = is_signed_in;
         });
         self.notify_about(notices);
-        if is_active {
-            ACTIVE_POLL_INTERVAL
-        } else {
-            POLL_INTERVAL
-        }
+        wait
     }
 
     fn notify_about(&self, notices: Vec<Notice>) {
@@ -204,5 +202,16 @@ impl Worker {
             }
             Err(_) => {}
         }
+    }
+}
+
+fn poll_interval(packs: &[PackStatus]) -> Duration {
+    let (waiting, others): (Vec<_>, Vec<_>) = packs.iter().partition(|pack| pack.state.is_waiting_to_swap());
+    if others.iter().any(|pack| pack.state.is_active()) {
+        ACTIVE_POLL_INTERVAL
+    } else if waiting.is_empty() {
+        POLL_INTERVAL
+    } else {
+        SWAP_POLL_INTERVAL
     }
 }
