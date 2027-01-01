@@ -15,8 +15,8 @@ use crate::{steam, vpk};
 const PACK_LIST_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const RETRY_DELAY: Duration = Duration::from_secs(60);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
-/// CS2 lets go of a pack for a moment when it reloads its addons, which is not leaving the server.
-const LEFT_SERVER_AFTER: Duration = Duration::from_secs(3);
+/// CS2 lets go of a pack for about four seconds at a map change, which is not leaving the server.
+const LEFT_SERVER_AFTER: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum PackState {
