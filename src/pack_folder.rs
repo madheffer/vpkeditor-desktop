@@ -175,7 +175,7 @@ impl PackFolder {
         let mut files = Vec::new();
         for index in 0..archive.len() {
             let mut member = archive.by_index(index)?;
-            let name = member.name();
+            let name = member.name()?;
             let suffix = name
                 .strip_suffix(vpk::EXTENSION)
                 .and_then(|stem| stem.rsplit_once('_'))

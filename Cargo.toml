@@ -3,7 +3,7 @@ name = "vpkeditor"
 description = "Keeps your VPK Editor build in CS2 up to date with its server pack."
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.89"
 license = "MIT"
 publish = false
 
@@ -14,7 +14,7 @@ serde_json = "1"
 sha2 = "0.10"
 crc32fast = "1"
 ureq = { version = "2.12", features = ["json"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

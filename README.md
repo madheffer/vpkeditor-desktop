@@ -53,7 +53,7 @@ block it. You do not have to take our word for it:
 
 ## Build it yourself
 
-Install [Rust](https://rustup.rs) (1.82 or newer) with the Visual Studio C++ build tools it asks for, then:
+Install [Rust](https://rustup.rs) (1.89 or newer) with the Visual Studio C++ build tools it asks for, then:
 
 ```
 cargo test --locked

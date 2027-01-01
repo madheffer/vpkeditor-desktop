@@ -244,10 +244,8 @@ impl<A: Api> Updater<A> {
         record.file = file;
 
         let requested = self.session(workshop_id).requested;
-        let is_enabled = mode != UpdateMode::Off
-            || requested
-            || record.pending.as_ref().is_some_and(|build| build.requested);
-        if let Some(pending) = record.pending.clone().filter(|_| is_enabled) {
+        let may_install = mode == UpdateMode::Automatic || requested;
+        if let Some(pending) = record.pending.clone().filter(|build| may_install || build.requested) {
             let follow = |updater: &mut Self| updater.follow_build(workshop_id, folder, record, pending);
             return self.with_retries(workshop_id, follow).map(Some);
         }
@@ -255,7 +253,7 @@ impl<A: Api> Updater<A> {
         if record.recipe.is_none() || (is_missing && !contents.has_official_pack) {
             return Ok(None);
         }
-        if !is_enabled {
+        if mode == UpdateMode::Off && !requested {
             return Ok(Some(PackState::Off));
         }
 
@@ -1079,6 +1077,25 @@ mod tests {
         pc.updater.update_now(pc.workshop_id);
         assert_eq!(pc.settle(), Some(PackState::Ready));
         assert_eq!((pc.installed_version().as_str(), pc.site().downloads.get()), ("r1", 1));
+    }
+
+    #[test]
+    fn a_waiting_build_needs_the_players_word_once_they_want_to_be_asked() {
+        let mut pc = TestPc::new(UpdateMode::Automatic);
+        pc.settle();
+        let game = open_like_cs2(&pc.build_path());
+        pc.site_publishes("r2", 1);
+        assert_eq!(pc.settle(), Some(PackState::Ready));
+
+        pc.settings.packs.insert(pc.workshop_id, UpdateMode::Ask);
+        drop(game);
+        assert_eq!(pc.settle(), Some(PackState::UpdateReady));
+        assert_eq!(pc.installed_version(), "r1");
+
+        pc.updater.update_now(pc.workshop_id);
+        assert_eq!(pc.settle(), Some(PackState::Current));
+        assert_eq!(pc.installed_version(), "r2");
+        assert_eq!(pc.site().downloads.get(), 1, "the waiting build is used");
     }
 
     #[test]
