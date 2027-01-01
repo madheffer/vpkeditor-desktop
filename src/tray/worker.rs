@@ -20,6 +20,7 @@ const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const SWAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const SIGN_IN_PROMPT: &str = "Sign in to keep your build up to date";
 
 /// Changes what the tray shows, from any thread.
 #[derive(Clone, Copy)]
@@ -37,6 +38,14 @@ impl Reporter {
 
     fn notify(self, notification: Notification) {
         self.change_view(|view| view.notifications.push(notification));
+    }
+
+    fn show_signed_out(self) {
+        self.change_view(|view| {
+            view.is_signed_in = false;
+            view.problem = Some(SIGN_IN_PROMPT);
+            view.packs.clear();
+        });
     }
 }
 
@@ -57,6 +66,31 @@ pub fn start(app: &'static App, window: HWND, commands: Receiver<Command>) {
         sign_in_attempt: 0,
     };
     thread::spawn(move || worker.run(&commands));
+}
+
+/// Takes effect at once, even while the worker waits for the site or downloads a build.
+pub fn sign_out(app: &'static App, window: HWND) -> Result<()> {
+    let key = storage::load_key();
+    storage::delete_key()?;
+    let reporter = Reporter { app, window: window as isize };
+    reporter.show_signed_out();
+    // Only fails while the app is closing.
+    let _ = app.commands.send(Command::SignedOut);
+    if let Some(key) = key {
+        thread::spawn(move || end_key(reporter, key));
+    }
+    Ok(())
+}
+
+fn end_key(reporter: Reporter, key: String) {
+    let result = ApiClient::new(&storage::api_url(), Some(key)).sign_out();
+    // A key the site no longer knows is as signed out as it gets.
+    if result.is_err_and(|error| error.downcast_ref() != Some(&ApiError::SignedOut)) {
+        reporter.notify(Notification::new(
+            "Signed out on this PC only",
+            "The site could not be reached. Sign this PC out on your Account page.",
+        ));
+    }
 }
 
 impl Worker {
@@ -102,7 +136,7 @@ impl Worker {
         } else if library.is_none() {
             Some("CS2 was not found on this PC")
         } else if !is_signed_in {
-            Some("Sign in to keep your build up to date")
+            Some(SIGN_IN_PROMPT)
         } else {
             None
         };
@@ -131,6 +165,11 @@ impl Worker {
         let Some(updater) = &mut self.updater else { return IDLE_POLL_INTERVAL };
         let settings = lock(&self.reporter.app.settings).clone();
         let packs = updater.tick(&settings);
+        if storage::load_key().is_none() {
+            // The player signed out during the tick, so what it found no longer matters.
+            self.updater = None;
+            return Duration::ZERO;
+        }
         let notices = updater.take_notices();
         let is_signed_in = !updater.is_signed_out();
         let wait = poll_interval(&packs);
@@ -169,26 +208,8 @@ impl Worker {
             }
             Command::SignIn => self.start_sign_in(),
             Command::SignInFinished { attempt, result } => self.finish_sign_in(attempt, result),
-            Command::SignOut => self.sign_out(),
+            Command::SignedOut => self.updater = None,
             Command::SettingsChanged => {}
-        }
-    }
-
-    fn sign_out(&mut self) {
-        let key = storage::load_key();
-        self.updater = None;
-        if let Err(error) = storage::delete_key() {
-            self.reporter.notify(Notification::new("You are not signed out", error.to_string()));
-            return;
-        }
-        let Some(key) = key else { return };
-        let result = ApiClient::new(&storage::api_url(), Some(key)).sign_out();
-        // A key the site no longer knows is as signed out as it gets.
-        if result.is_err_and(|error| error.downcast_ref() != Some(&ApiError::SignedOut)) {
-            self.reporter.notify(Notification::new(
-                "Signed out on this PC only",
-                String::from("The site could not be reached. Sign this PC out on your Account page."),
-            ));
         }
     }
 

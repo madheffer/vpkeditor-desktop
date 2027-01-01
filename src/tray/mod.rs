@@ -36,7 +36,7 @@ enum Command {
     UpdateNow(u64),
     SignIn,
     SignInFinished { attempt: u32, result: Result<String> },
-    SignOut,
+    SignedOut,
     SettingsChanged,
 }
 
@@ -242,7 +242,9 @@ fn run_action(window: HWND, action: Action) {
             report_error(window, "The site was not opened", windows::open_in_browser(&url));
         }
         Action::SignIn => send(Command::SignIn),
-        Action::SignOut => send(Command::SignOut),
+        Action::SignOut => {
+            report_error(window, "You are not signed out", worker::sign_out(app, window));
+        }
         Action::ToggleStartWithWindows => {
             let result = windows::set_starts_with_windows(!windows::starts_with_windows());
             report_error(window, "Start with Windows was not changed", result);
