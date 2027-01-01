@@ -24,7 +24,8 @@ setting and its own updates.
 
 ## What it does on your PC
 
-- **Reads** Steam's library list and its workshop record for CS2, to find the pack folders and their release.
+- **Reads** Steam's folder from the registry, and its library list and workshop record for CS2, to find the pack
+  folders and their release. A build from the site is recognised by the `vpkeditor/preset.json` inside it.
 - **Writes and deletes** only in `steamapps\workshop\content\730\<pack id>`, for packs you have a build in.
   Your build is kept there as `<pack id>.vpk` (or `_dir` and numbered parts when it is over 2 GB). Steam's own files
   for that pack and `publish_data.txt` are removed once your build is on the release they hold. If a swap is cut off,

@@ -10,17 +10,22 @@ use crate::storage::environment;
 use crate::vdf::{self, Value};
 
 const CS2_APP_ID: u32 = 730;
-const CS2_FILE: &str = "steamapps/common/Counter-Strike Global Offensive/game/csgo/pak01_dir.vpk";
-const DEFAULT_STEAM_FOLDER: &str = r"C:\Program Files (x86)\Steam";
 
 /// The Steam library CS2 is installed in.
 pub fn find_library() -> Option<PathBuf> {
     if let Some(library) = environment("VPKEDITOR_LIBRARY") {
         return Some(library.into());
     }
-    libraries(&steam_folder()?).into_iter().find(|library| library.join(CS2_FILE).is_file())
+    library_with_cs2(&steam_folder()?)
 }
 
+/// Steam keeps a manifest of each game in the library it is installed in.
+fn library_with_cs2(steam_folder: &Path) -> Option<PathBuf> {
+    let manifest = format!("steamapps/appmanifest_{CS2_APP_ID}.acf");
+    libraries(steam_folder).into_iter().find(|library| library.join(&manifest).is_file())
+}
+
+/// Steam writes its own folder to the registry.
 fn steam_folder() -> Option<PathBuf> {
     let from_registry = |hive: HKEY, key: &str, value: &str| {
         let key = RegKey::predef(hive).open_subkey(key).ok()?;
@@ -29,7 +34,7 @@ fn steam_folder() -> Option<PathBuf> {
     [
         from_registry(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
         from_registry(HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
-        Some(DEFAULT_STEAM_FOLDER.to_string()),
+        from_registry(HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
     ]
     .into_iter()
     .flatten()
@@ -104,7 +109,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_every_library() {
+    fn finds_every_library_and_the_one_with_cs2() {
         let temp = tempfile::tempdir().unwrap();
         let steam = temp.path().join("Steam");
         let other = temp.path().join("Games");
@@ -114,7 +119,12 @@ mod tests {
             other.display().to_string().replace('\\', r"\\")
         );
         fs::write(steam.join("steamapps/libraryfolders.vdf"), list).unwrap();
-        assert_eq!(libraries(&steam), [steam, other]);
+        assert_eq!(libraries(&steam), [steam.clone(), other.clone()]);
+
+        assert_eq!(library_with_cs2(&steam), None);
+        fs::create_dir_all(other.join("steamapps")).unwrap();
+        fs::write(other.join(format!("steamapps/appmanifest_{CS2_APP_ID}.acf")), "").unwrap();
+        assert_eq!(library_with_cs2(&steam), Some(other));
     }
 
     #[test]

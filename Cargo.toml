@@ -1,7 +1,7 @@
 [package]
 name = "vpkeditor"
 description = "Keeps your VPK Editor build in CS2 up to date with its server pack."
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"

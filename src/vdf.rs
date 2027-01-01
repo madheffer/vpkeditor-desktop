@@ -142,11 +142,11 @@ mod tests {
     // a comment
     "0"
     {
-        "path"     "C:\\Program Files (x86)\\Steam"
+        "path"     "X:\\Games (x86)\\Steam"
         "label"    ""
         "apps"     { "730" "35000000000" }
     }
-    "1"    { "path" "D:\\Bücher \"x\"" }
+    "1"    { "path" "Y:\\Bücher \"x\"" }
 }
 "#,
         )
@@ -154,10 +154,10 @@ mod tests {
         let folders = document.object("LibraryFolders").unwrap();
         assert_eq!(folders.values().count(), 2);
         let first = folders.object("0").unwrap();
-        assert_eq!(first.text("path"), Some(r"C:\Program Files (x86)\Steam"));
+        assert_eq!(first.text("path"), Some(r"X:\Games (x86)\Steam"));
         assert_eq!(first.text("label"), Some(""));
         assert!(first.object("apps").unwrap().text("730").is_some());
-        assert_eq!(folders.object("1").unwrap().text("path"), Some(r#"D:\Bücher "x""#));
+        assert_eq!(folders.object("1").unwrap().text("path"), Some(r#"Y:\Bücher "x""#));
     }
 
     #[test]
